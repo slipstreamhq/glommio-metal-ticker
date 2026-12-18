@@ -98,6 +98,38 @@ curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/app.js" | grep -q "connect
 HEALTH="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/health")"
 echo "    GET /health -> $HEALTH"
 grep -q "ok driver=virtio-net" <<<"$HEALTH"
+grep -q "msix=true" <<<"$HEALTH"
+
+echo "==> Measuring 20 sequential HTTP /health RTTs (MSI-X interrupt wakeups, zero polling)..."
+python3 - "$HOST_PORT" <<'PY'
+import socket, statistics, sys, time
+
+port = int(sys.argv[1])
+req = f"GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode()
+rtts_ms = []
+for _ in range(20):
+    t0 = time.perf_counter()
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    s.sendall(req)
+    resp = b""
+    while True:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        resp += chunk
+    s.close()
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    assert b"200 OK" in resp and b"msix=true" in resp, resp
+    rtts_ms.append(dt_ms)
+
+rtts_ms.sort()
+print(
+    f"    20x GET /health RTT: min={rtts_ms[0]:.2f}ms "
+    f"p50={statistics.median(rtts_ms):.2f}ms "
+    f"p95={rtts_ms[18]:.2f}ms max={rtts_ms[-1]:.2f}ms"
+)
+PY
 
 TRADE_RESP="$(curl -fsS --max-time 5 -X POST -H "Content-Type: application/json" \
     -d '{"ticker":"GLOM","price_cents":99900,"qty":50000}' \
@@ -187,6 +219,8 @@ if [[ "$QEMU_RC" -ne 33 ]]; then
     exit 1
 fi
 grep -q "GLOMMIO_METAL_TICKER_SMOKE_PASS" "$LOG_FILE"
+grep -q "msix_irqs=[1-9]" "$LOG_FILE"
+grep -q "tx_drops=0" "$LOG_FILE"
 grep -qa "slide=1:" "$NVME_IMG"
 echo "==> Host verified persisted journal-core WAL slides inside nvme-wal.img!"
 echo "==> glommio-metal-ticker QEMU GPT + NVMe + DHCPv4 + HTTP + WebSocket smoke test PASSED!"

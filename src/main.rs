@@ -28,8 +28,8 @@ use actor_core::{
     run_actor_with_handles,
 };
 use glommio_metal_drivers::{
-    EcamRegion, EnaDevice, MetalNetSmoltcp, NvmeController, NvmeIoQueue, VirtioBlk, VirtioNet,
-    VirtioRng,
+    EcamRegion, EnaDevice, MetalNetSmoltcp, MsixRoute, NvmeController, NvmeIoQueue, VirtioBlk,
+    VirtioNet, VirtioRng,
 };
 use glommio_metal_hal::{
     acpi::{parse_madt, parse_mcfg, parse_root_sdt_entries, parse_rsdp, parse_sdt_header},
@@ -45,7 +45,8 @@ use glommio_metal_hal::{
 use glommio_metal_runtime::{
     MetalActorRuntime, MetalClock, MetalExecutor, MetalExecutorConfig,
     arch::x86_64_irq::{ApicHltIdle, calibrate_tsc, init_local_apic_timer, install_idt},
-    now, sleep, spawn_local, yield_now,
+    device_irq_count, device_irq_vector, now, sleep, spawn_local, timeout, wait_for_device_irq,
+    yield_now,
 };
 use glommio_metal_shardheap::{
     install as install_shardheap, install_clock as install_shardheap_clock, shardheap::ShardAlloc,
@@ -345,18 +346,26 @@ pub unsafe extern "efiapi" fn efi_main(
     let mut nic_opt: Option<MetalNetSmoltcp> = None;
     let mut wal_disk = WalDisk::None;
     let mut rng_seed: u64 = boot_tsc ^ 0x474C_4F4D_4D49_4F31;
+    let bsp_apic_id = cpuid_initial_apic_id();
+    const NET_IRQ_SLOT: u8 = 0;
+    let net_msix_route = MsixRoute::new(
+        bsp_apic_id,
+        device_irq_vector(NET_IRQ_SLOT).expect("valid IRQ slot"),
+    );
 
     for dev in &devices {
         if EnaDevice::matches(dev) && nic_opt.is_none() {
-            let res =
-                with_frame_provider(|p| unsafe { EnaDevice::init(&ecam, dev, direct_map, p) })
-                    .expect("frame provider");
+            let res = with_frame_provider(|p| unsafe {
+                EnaDevice::init_with_msix(&ecam, dev, direct_map, p, Some(net_msix_route))
+            })
+            .expect("frame provider");
             match res {
                 Ok(ena) => {
                     let _ = writeln!(
                         serial,
-                        "[metal-ticker] initialized AWS ENA NIC (placement={:?})",
-                        ena.tx_placement()
+                        "[metal-ticker] initialized AWS ENA NIC (placement={:?}, msix={})",
+                        ena.tx_placement(),
+                        ena.msix_enabled()
                     );
                     nic_opt = Some(MetalNetSmoltcp::Ena(ena));
                 }
@@ -365,11 +374,16 @@ pub unsafe extern "efiapi" fn efi_main(
                 }
             }
         } else if VirtioNet::matches(dev) && nic_opt.is_none() {
-            let res =
-                with_frame_provider(|p| unsafe { VirtioNet::init(&ecam, dev, direct_map, p) })
-                    .expect("frame provider");
+            let res = with_frame_provider(|p| unsafe {
+                VirtioNet::init_with_msix(&ecam, dev, direct_map, p, Some(net_msix_route))
+            })
+            .expect("frame provider");
             if let Ok(vnet) = res {
-                let _ = writeln!(serial, "[metal-ticker] initialized virtio-net NIC");
+                let _ = writeln!(
+                    serial,
+                    "[metal-ticker] initialized virtio-net NIC (msix={}, zero-copy-dma=true)",
+                    vnet.msix_enabled()
+                );
                 nic_opt = Some(MetalNetSmoltcp::Virtio(vnet));
             }
         } else if VirtioRng::matches(dev) {
@@ -445,18 +459,19 @@ pub unsafe extern "efiapi" fn efi_main(
 
     let clock = MetalClock::new(cal, boot_tsc, rdtsc);
     let idle = Arc::new(unsafe { ApicHltIdle::new() });
-    let cfg = MetalExecutorConfig::spin(cpuid_initial_apic_id(), clock).with_idle_strategy(idle);
+    let cfg = MetalExecutorConfig::spin(bsp_apic_id, clock).with_idle_strategy(idle);
     let executor = MetalExecutor::new(cfg);
 
     let wal_label = wal_disk.label();
+    let msix_label = if nic.msix_enabled() { "MSI-X" } else { "poll" };
     let meta = RuntimeMetadata {
-        net_desc: format!("{nic_driver} (DHCP pending)"),
+        net_desc: format!("{nic_driver} ({msix_label}, zero-copy DMA, DHCP pending)"),
         storage_desc: wal_label,
         allocator_desc: format!("shardheap ({} MiB phys)", free_bytes / (1024 * 1024)),
         target_desc: String::from("x86_64-unknown-uefi (zero-Linux)"),
     };
 
-    executor.run(async move {
+    let (final_reports, final_tx_drops) = executor.run(async move {
         let id_gen = Rc::new(ActorIdGenerator::new(NodeId(0), ShardId(0)));
         let runtime_handle = RuntimeHandle::new(MetalActorRuntime, Rc::clone(&id_gen));
         let dyn_boundary: Rc<dyn PollBoundary> = Rc::new(NoCatchBoundary);
@@ -529,8 +544,7 @@ pub unsafe extern "efiapi" fn efi_main(
         let mut latest_snap_json = coord.to_snapshot_json();
         let mut latest_ws_json = coord.to_ws_event_json();
 
-        let mut shutting_down = false;
-        let mut shutdown_ticks = 0u32;
+        let mut shutdown_at_ms: Option<u64> = None;
 
         loop {
             let uptime_ms = now().as_nanos() / 1_000_000;
@@ -551,7 +565,7 @@ pub unsafe extern "efiapi" fn efi_main(
                         }
                         leased_ip = Some(cfg.address);
                         coord.meta.net_desc = format!(
-                            "{nic_driver} ({} / mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
+                            "{nic_driver} ({}, {msix_label}, zero-copy / mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
                             cfg.address.address(),
                             mac[0],
                             mac[1],
@@ -561,10 +575,12 @@ pub unsafe extern "efiapi" fn efi_main(
                             mac[5]
                         );
                         health_line = format!(
-                            "ok driver={nic_driver} ip={} port={LISTEN_PORT} reports={} wal={}\n",
+                            "ok driver={nic_driver} ip={} port={LISTEN_PORT} reports={} wal={} msix={} msix_irqs={}\n",
                             cfg.address.address(),
                             coord.reports_published,
-                            coord.wal_frames_persisted
+                            coord.wal_frames_persisted,
+                            nic.msix_enabled(),
+                            device_irq_count(NET_IRQ_SLOT)
                         );
                         if !banner_printed {
                             banner_printed = true;
@@ -576,8 +592,9 @@ pub unsafe extern "efiapi" fn efi_main(
                             );
                             let _ = writeln!(
                                 s,
-                                "[metal-ticker] READY http://{}:{LISTEN_PORT}/ (driver={nic_driver}, wal={})",
+                                "[metal-ticker] READY http://{}:{LISTEN_PORT}/ (driver={nic_driver}, msix={}, wal={})",
                                 cfg.address.address(),
+                                nic.msix_enabled(),
                                 wal_disk.label()
                             );
                         }
@@ -603,15 +620,19 @@ pub unsafe extern "efiapi" fn efi_main(
                 leased_ip = Some(fallback);
                 coord.meta.net_desc = format!("{nic_driver} (10.0.2.15 static fallback)");
                 health_line = format!(
-                    "ok driver={nic_driver} ip=10.0.2.15 port={LISTEN_PORT} reports={} wal={}\n",
-                    coord.reports_published, coord.wal_frames_persisted
+                    "ok driver={nic_driver} ip=10.0.2.15 port={LISTEN_PORT} reports={} wal={} msix={} msix_irqs={}\n",
+                    coord.reports_published,
+                    coord.wal_frames_persisted,
+                    nic.msix_enabled(),
+                    device_irq_count(NET_IRQ_SLOT)
                 );
                 if !banner_printed {
                     banner_printed = true;
                     let mut s = Serial16550::new(COM1_PORT);
                     let _ = writeln!(
                         s,
-                        "[metal-ticker] READY http://10.0.2.15:{LISTEN_PORT}/ (driver={nic_driver}, fallback)"
+                        "[metal-ticker] READY http://10.0.2.15:{LISTEN_PORT}/ (driver={nic_driver}, msix={}, fallback)",
+                        nic.msix_enabled()
                     );
                 }
             }
@@ -624,12 +645,13 @@ pub unsafe extern "efiapi" fn efi_main(
                 &latest_ws_json,
                 &health_line,
             );
+            let had_injected_trades = !fx.injected_trades.is_empty();
             for trade in fx.injected_trades {
                 coord.trades_injected += 1;
                 let _ = part_refs[trade.partition].try_tell(PartitionMsg::Trade(trade));
             }
-            if fx.shutdown_requested {
-                shutting_down = true;
+            if fx.shutdown_requested && shutdown_at_ms.is_none() {
+                shutdown_at_ms = Some(uptime_ms);
             }
 
             // 3. Generate a burst of synthetic trades every 100 ms (~80 trades/sec).
@@ -665,25 +687,61 @@ pub unsafe extern "efiapi" fn efi_main(
                     .map(|c| format!("{}", c.address()))
                     .unwrap_or_else(|| String::from("pending"));
                 health_line = format!(
-                    "ok driver={nic_driver} ip={ip_str} port={LISTEN_PORT} reports={} wal={} ws={}\n",
+                    "ok driver={nic_driver} ip={ip_str} port={LISTEN_PORT} reports={} wal={} ws={} msix={} msix_irqs={}\n",
                     coord.reports_published,
                     coord.wal_frames_persisted,
-                    server.ws_client_count()
+                    server.ws_client_count(),
+                    nic.msix_enabled(),
+                    device_irq_count(NET_IRQ_SLOT)
                 );
                 server.broadcast_ws_text(&latest_ws_json);
             }
 
-            if shutting_down {
-                shutdown_ticks += 1;
-                if shutdown_ticks >= 30 {
-                    break;
-                }
+            // 5. Flush all queued HTTP/WS replies onto the NIC immediately before parking.
+            let flush_ms = now().as_nanos() / 1_000_000;
+            let flush_ts = SmolInstant::from_millis(flush_ms as i64);
+            let flush_activity = iface.poll(flush_ts, &mut nic, &mut sockets);
+
+            if let Some(shut_ms) = shutdown_at_ms
+                && flush_ms.saturating_sub(shut_ms) >= 40
+            {
+                break (coord.reports_published, nic.tx_drops());
             }
 
-            if matches!(activity, PollResult::SocketStateChanged) {
+            if matches!(activity, PollResult::SocketStateChanged)
+                || matches!(flush_activity, PollResult::SocketStateChanged)
+                || had_injected_trades
+            {
                 yield_now().await;
             } else {
-                sleep(Duration::from_millis(2)).await;
+                // Compute exact time until next scheduled trade burst, slide, or smoltcp timer.
+                let next_trade_ms = 100u64.saturating_sub(flush_ms.saturating_sub(last_trade_ms));
+                let next_slide_ms =
+                    SLIDE_MS.saturating_sub(flush_ms.saturating_sub(last_slide_ms));
+                let mut wait_budget = Duration::from_millis(next_trade_ms.min(next_slide_ms));
+                if let Some(smol_delay) = iface.poll_delay(flush_ts, &sockets) {
+                    wait_budget = wait_budget.min(Duration::from_micros(smol_delay.total_micros()));
+                }
+                if shutdown_at_ms.is_some() {
+                    wait_budget = wait_budget.min(Duration::from_millis(5));
+                }
+                if wait_budget.is_zero() {
+                    yield_now().await;
+                } else if nic.msix_enabled() {
+                    // Park race-free in hardware `STI; HLT`: wakes in microseconds on
+                    // PCIe MSI-X RX interrupt or exactly on `wait_budget` via LAPIC timer.
+                    let _ = timeout(
+                        wait_budget,
+                        wait_for_device_irq(NET_IRQ_SLOT, || {
+                            nic.arm_rx_irq();
+                            nic.has_rx_pending()
+                        }),
+                    )
+                    .await;
+                    nic.disarm_rx_irq();
+                } else {
+                    sleep(wait_budget.min(Duration::from_millis(2))).await;
+                }
             }
         }
     });
@@ -691,15 +749,23 @@ pub unsafe extern "efiapi" fn efi_main(
     #[cfg(feature = "qemu-exit")]
     {
         let mut s = Serial16550::new(COM1_PORT);
+        let _ = writeln!(
+            s,
+            "[metal-ticker] shutdown summary: reports={final_reports}, msix_irqs={}, tx_drops={final_tx_drops}",
+            device_irq_count(NET_IRQ_SLOT)
+        );
         let _ = writeln!(s, "GLOMMIO_METAL_TICKER_SMOKE_PASS");
         // SAFETY: CPL 0 QEMU debug exit I/O port.
         unsafe { glommio_metal_hal::arch::x86_64::qemu_debug_exit(0x10) };
     }
 
     #[cfg(not(feature = "qemu-exit"))]
-    loop {
-        // SAFETY: Halting permanently on exit.
-        unsafe { disable_interrupts() };
-        core::hint::spin_loop();
+    {
+        let _ = (final_reports, final_tx_drops);
+        loop {
+            // SAFETY: Halting permanently on exit.
+            unsafe { disable_interrupts() };
+            core::hint::spin_loop();
+        }
     }
 }
