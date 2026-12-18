@@ -56,6 +56,10 @@ alloc_port() {
     python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
 }
 
+alloc_udp_port() {
+    python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
+}
+
 ACCEL_ARGS=(-cpu max)
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
     ACCEL_ARGS=(-enable-kvm -cpu host)
@@ -64,7 +68,8 @@ fi
 boot_qemu() {
     local http_port="$1"
     local tls_port="$2"
-    local log_file="$3"
+    local udp_port="$3"
+    local log_file="$4"
 
     qemu-system-x86_64 \
         -machine q35 \
@@ -86,7 +91,7 @@ boot_qemu() {
         -device nvme,drive=nvme0,serial=GLOMMIO-WAL-0 \
         -object rng-random,id=rng0,filename=/dev/urandom \
         -device virtio-rng-pci,rng=rng0,disable-legacy=on \
-        -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${http_port}-:8080,hostfwd=tcp:127.0.0.1:${tls_port}-:8443" \
+        -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${http_port}-:8080,hostfwd=tcp:127.0.0.1:${tls_port}-:8443,hostfwd=udp:127.0.0.1:${udp_port}-:9000" \
         -device virtio-net-pci,netdev=net0,disable-legacy=on \
         </dev/null >/dev/null 2>&1 &
     QEMU_PID=$!
@@ -128,20 +133,25 @@ shutdown_qemu() {
 # =========================================================================
 HOST_PORT="$(alloc_port)"
 HOST_TLS_PORT="$(alloc_port)"
+HOST_UDP_PORT="$(alloc_udp_port)"
 LOG_FILE="$WORK_DIR/serial-boot1.log"
-echo "==> Boot #1 (smp=${SMP_CORES}, http=:${HOST_PORT}->:8080, https=:${HOST_TLS_PORT}->:8443)"
-boot_qemu "$HOST_PORT" "$HOST_TLS_PORT" "$LOG_FILE"
+echo "==> Boot #1 (smp=${SMP_CORES}, http=:${HOST_PORT}->:8080, https=:${HOST_TLS_PORT}->:8443, udp=:${HOST_UDP_PORT}->:9000)"
+boot_qemu "$HOST_PORT" "$HOST_TLS_PORT" "$HOST_UDP_PORT" "$LOG_FILE"
 
 echo "==> Checking plaintext HTTP endpoints (:8080)..."
-curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/" | grep -q "glommio-metal-ticker"
-curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/style.css" | grep -q "topbar"
-curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/app.js" | grep -q "connectWs"
+INDEX_HTML="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/")"
+grep -q "glommio-metal-ticker" <<<"$INDEX_HTML"
+STYLE_CSS="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/style.css")"
+grep -q "topbar" <<<"$STYLE_CSS"
+APP_JS="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/app.js")"
+grep -q "connectWs" <<<"$APP_JS"
 
 HEALTH="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/health")"
 echo "    GET /health -> $HEALTH"
 grep -q "ok driver=virtio-net" <<<"$HEALTH"
 grep -q "io_mode=${EXPECTED_IO_MODE}" <<<"$HEALTH"
 grep -q "net_q=1" <<<"$HEALTH"
+grep -q "tx_csum=" <<<"$HEALTH"
 grep -q "cores=${SMP_CORES}" <<<"$HEALTH"
 grep -q "compute_shards=${EXPECTED_SHARDS}" <<<"$HEALTH"
 grep -q "msix=true" <<<"$HEALTH"
@@ -185,6 +195,56 @@ print(
     f"    20x GET /health RTT: min={rtts_ms[0]:.2f}ms "
     f"p50={statistics.median(rtts_ms):.2f}ms "
     f"p95={rtts_ms[18]:.2f}ms max={rtts_ms[-1]:.2f}ms"
+)
+PY
+
+echo "==> Measuring 20 sequential bare-metal UDP :9000 PING + QUOTE datagrams (zero-copy + TX csum offload)..."
+python3 - "$HOST_UDP_PORT" <<'PY'
+import socket, statistics, sys, time
+
+port = int(sys.argv[1])
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(3.0)
+rtts_ms = []
+for i in range(20):
+    payload = b"PING\n" if i % 2 == 0 else b"QUOTE\n"
+    t0 = time.perf_counter()
+    s.sendto(payload, ("127.0.0.1", port))
+    data, _ = s.recvfrom(2048)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    if i % 2 == 0:
+        assert data.startswith(b"PONG ") and b"tx_csum=" in data, data
+    else:
+        assert data.startswith(b"QUOTE ") and b"leader=" in data, data
+    rtts_ms.append(dt_ms)
+s.close()
+rtts_ms.sort()
+print(
+    f"    20x UDP :9000 RTT: min={rtts_ms[0]:.2f}ms "
+    f"p50={statistics.median(rtts_ms):.2f}ms "
+    f"p95={rtts_ms[18]:.2f}ms max={rtts_ms[-1]:.2f}ms"
+)
+PY
+
+echo "==> Checking SPDK doorbell coalescing & UDP metrics in /metrics..."
+METRICS_POST_UDP="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/metrics")"
+python3 - "$METRICS_POST_UDP" <<'PY'
+import sys
+m = {}
+for line in sys.argv[1].splitlines():
+    if line and not line.startswith("#"):
+        k, v = line.split()[:2]
+        m[k] = float(v)
+assert m["metal_net_tx_csum_offload"] in (0.0, 1.0), m
+assert m["metal_udp_rx_datagrams_total"] >= 20, m
+assert m["metal_udp_tx_datagrams_total"] >= 20, m
+pkts = m["metal_net_rx_packets_total"] + m["metal_net_tx_packets_total"]
+dbs = m["metal_net_doorbell_rings_total"]
+assert pkts > dbs > 0, f"expected SPDK doorbell coalescing (pkts={pkts} > doorbells={dbs})"
+print(
+    f"    SPDK batching VERIFIED -> pkts={int(pkts)} (rx={int(m['metal_net_rx_packets_total'])}, "
+    f"tx={int(m['metal_net_tx_packets_total'])}) with {int(dbs)} MMIO doorbells "
+    f"({pkts / dbs:.2f}x pkts/doorbell)"
 )
 PY
 
@@ -339,9 +399,10 @@ grep -qa "slide=1:" "$NVME_IMG"
 # =========================================================================
 HOST_PORT2="$(alloc_port)"
 HOST_TLS_PORT2="$(alloc_port)"
+HOST_UDP_PORT2="$(alloc_udp_port)"
 LOG_FILE2="$WORK_DIR/serial-boot2.log"
 echo "==> Boot #2 (Cold Reboot NVMe WAL Recovery + Live W^X #PF Crash Dump, smp=${SMP_CORES})"
-boot_qemu "$HOST_PORT2" "$HOST_TLS_PORT2" "$LOG_FILE2"
+boot_qemu "$HOST_PORT2" "$HOST_TLS_PORT2" "$HOST_UDP_PORT2" "$LOG_FILE2"
 
 STATUS_JSON2="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT2}/api/status")"
 python3 - "$STATUS_JSON2" "$BOOT1_REPORTS" <<'PY'
@@ -382,9 +443,10 @@ grep -q "crash dump persisted to NVMe page .*: ok=true" "$LOG_FILE2"
 # =========================================================================
 HOST_PORT3="$(alloc_port)"
 HOST_TLS_PORT3="$(alloc_port)"
+HOST_UDP_PORT3="$(alloc_udp_port)"
 LOG_FILE3="$WORK_DIR/serial-boot3.log"
 echo "==> Boot #3 (Cold Reboot NVMe Crash-Dump Recovery Verification, smp=${SMP_CORES})"
-boot_qemu "$HOST_PORT3" "$HOST_TLS_PORT3" "$LOG_FILE3"
+boot_qemu "$HOST_PORT3" "$HOST_TLS_PORT3" "$HOST_UDP_PORT3" "$LOG_FILE3"
 
 LAST_CRASH3="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT3}/api/last-crash")"
 echo "    GET /api/last-crash (Boot #3) -> $LAST_CRASH3"
@@ -412,4 +474,4 @@ cat "$LOG_FILE3"
 grep -q "RECOVERED PRIOR CRASH: kind=cpu_exception vec=14 err=0x3" "$LOG_FILE3"
 grep -q "GLOMMIO_METAL_TICKER_SMOKE_PASS" "$LOG_FILE3"
 
-echo "==> glommio-metal-ticker Items #4 + #5 + #6 (TLS 1.3 + Auto I/O ${EXPECTED_IO_MODE} + W^X #PF Crash Sector + i6300esb Watchdog + /metrics) PASSED!"
+echo "==> glommio-metal-ticker Items #4-#7 (TLS 1.3 + Auto I/O ${EXPECTED_IO_MODE} + W^X #PF Crash Sector + i6300esb Watchdog + SPDK Batching + TX Csum + UDP :9000) PASSED!"

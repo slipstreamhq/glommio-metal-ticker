@@ -34,9 +34,9 @@ use core::{
 use actor_core::{Actor, ActorContext, ExitReason, LocalReplyTo};
 use glommio_metal_drivers::{
     ConnTimeoutConfig, CrashDumpRecord, EcamRegion, IoTopologyPolicy, IpChange, MetalBlockDevice,
-    MetalDevices, MetalNetStack, MetalTimeProvider, NetStackConfig, NvmeCrashSink, ProbeConfig,
-    build_tls13_server_config, collect_pci_mmio_ranges, generate_self_signed_ed25519,
-    read_crash_sector, seed_metal_rng,
+    MetalDevices, MetalNetPool, MetalNetStack, MetalNetWorkerSpec, MetalTimeProvider,
+    MetalUdpSocket, NetStackConfig, NvmeCrashSink, ProbeConfig, build_tls13_server_config,
+    collect_pci_mmio_ranges, generate_self_signed_ed25519, read_crash_sector, seed_metal_rng,
 };
 use glommio_metal_hal::{
     DirectMapFrameProvider,
@@ -50,7 +50,7 @@ use glommio_metal_runtime::{
     CrashEvent, MetalOneshotSender, MetalReceiver, MetalTakeCell,
     arch::x86_64_irq::ipi_irq_count,
     boot::{MetalBootConfig, MetalEarlyBoot, MetalHeapHooks, ShardContext},
-    device_irq_vector, metal_oneshot, metal_unbounded_channel, now, set_crash_hook,
+    device_irq_vector, metal_oneshot, metal_unbounded_channel, now, set_crash_hook, spawn_local,
     spawn_local_actor, yield_now,
 };
 use glommio_metal_shardheap::{
@@ -81,6 +81,9 @@ const WAL_RECOVERY_MAX_PAGES: u64 = 256;
 
 /// Hardware watchdog heartbeat timeout in seconds (`i6300esb`).
 const WATCHDOG_HEARTBEAT_SECS: u32 = 10;
+
+/// Bare-metal zero-copy UDP quote/ping port (`:9000`).
+const UDP_QUOTE_PORT: u16 = 9000;
 
 /// Dedicated lock-free static slot holding the secondary NVMe crash-dump queue.
 /// Written once on BSP before APs run and read at most once inside the
@@ -411,8 +414,56 @@ enum ShardCmd {
 
 struct TickerShared {
     dedicated_io_core: bool,
+    io_mode: &'static str,
+    stop_rss_workers: AtomicBool,
     ap_rxs: Vec<MetalTakeCell<MetalReceiver<ShardCmd>>>,
+    ap_net_workers: Vec<MetalTakeCell<MetalNetWorkerSpec>>,
     ap_shard_ptrs: Vec<AtomicUsize>,
+}
+
+/// Per-core secondary RSS network task running lock-free on AP cores `1..Q`
+/// whenever multi-queue RSS hardware (`mq-per-core` / `poll-mode`) is active.
+async fn rss_net_worker_task(
+    shard_idx: usize,
+    spec: MetalNetWorkerSpec,
+    shared: Arc<TickerShared>,
+) {
+    let mut stack = spec.into_stack();
+    let driver = stack.driver_name();
+    let queue_index = stack.queue_index();
+    let tx_csum = stack.tx_csum_offload();
+    let io_mode = shared.io_mode;
+    let mut udp = MetalUdpSocket::bind(stack.sockets_mut(), UDP_QUOTE_PORT, 32, 32)
+        .expect("bind AP RSS UDP :9000");
+
+    while !shared.stop_rss_workers.load(Ordering::Acquire) {
+        let polled = stack.poll();
+        let rx_pkts = stack.rx_packets();
+        let mut replies: Vec<(smoltcp::wire::IpEndpoint, String)> = Vec::new();
+        while let Some((ep, resp)) = udp.try_recv_in_place(stack.sockets_mut(), |data, ep| {
+            let cmd = core::str::from_utf8(data).unwrap_or("").trim();
+            let reply = if cmd.eq_ignore_ascii_case("PING") {
+                format!(
+                    "PONG core={shard_idx} driver={driver} io_mode={io_mode} tx_csum={tx_csum}\n"
+                )
+            } else {
+                format!("OK core={shard_idx} queue={queue_index} rx={rx_pkts}\n")
+            };
+            (ep, reply)
+        }) {
+            replies.push((ep, resp));
+        }
+        let had_udp = !replies.is_empty();
+        for (ep, reply) in replies {
+            let _ = udp.try_send(stack.sockets_mut(), ep, reply.as_bytes());
+        }
+        let (_, flush_changed) = stack.flush();
+        if polled.socket_changed || flush_changed || had_udp {
+            yield_now().await;
+        } else {
+            stack.wait_for_activity(Duration::from_millis(20)).await;
+        }
+    }
 }
 
 /// Async entry executed concurrently on every discovered AP core (`1..N`).
@@ -429,6 +480,12 @@ async fn ap_shard_main(ctx: ShardContext, shared: Arc<TickerShared>) {
             state: PartitionState::new(partition_id),
         });
     shared.ap_shard_ptrs[ap_slot].store(ctx.alloc_shard_ptr(), Ordering::Release);
+
+    let rss_task = shared
+        .ap_net_workers
+        .get(ap_slot)
+        .and_then(|cell| cell.take())
+        .map(|spec| spawn_local(rss_net_worker_task(shard_idx, spec, Arc::clone(&shared))));
 
     let mut rx = shared.ap_rxs[ap_slot]
         .take()
@@ -461,6 +518,9 @@ async fn ap_shard_main(ctx: ShardContext, shared: Arc<TickerShared>) {
         }
     }
 
+    if let Some(task) = rss_task {
+        task.await;
+    }
     let _ = actor_ref.tell(PartitionMsg::Stop).await;
     let _ = actor_task.await;
 }
@@ -581,17 +641,18 @@ pub unsafe extern "efiapi" fn efi_main(
     let dedicated_io_core = topology.is_dedicated_io_core();
     let compute_shards = topology.compute_core_indices.len().max(1);
     let primary_irq_slot = topology.net_irq_slots.first().copied().unwrap_or(0);
-    // Retain secondary per-core NIC queues (when `mq-per-core` is active) for the unikernel's lifetime.
-    let _extra_nics = devices.extra_nics;
+    let extra_nics = devices.extra_nics;
 
     let nic = devices
         .nic
         .expect("no supported NIC (AWS ENA or virtio-net) found on PCIe bus");
+    let tx_csum_on = nic.tx_csum_offload();
     let _ = writeln!(
         serial,
-        "[metal-ticker] NIC={} (msix={}, placement={:?}, rng_hw={})",
+        "[metal-ticker] NIC={} (msix={}, tx_csum={}, placement={:?}, rng_hw={})",
         nic.driver_name(),
         nic.msix_enabled(),
+        tx_csum_on,
         devices.ena_tx_placement,
         devices.rng_hardware_seeded
     );
@@ -661,16 +722,22 @@ pub unsafe extern "efiapi" fn efi_main(
     #[cfg(not(feature = "qemu-exit"))]
     let timeouts = ConnTimeoutConfig::default();
 
-    let mut net = MetalNetStack::new(
+    let pool = MetalNetPool::from_devices(
         nic,
+        extra_nics,
+        &topology,
         NetStackConfig::new(devices.rng_entropy, primary_irq_slot),
     );
+    let rss_workers_count = pool.workers.len();
+    let mut net = pool.primary;
+    let mut udp = MetalUdpSocket::bind(net.sockets_mut(), UDP_QUOTE_PORT, 32, 32)
+        .expect("bind zero-copy UDP :9000");
     let mut server = HttpWsServer::new(net.sockets_mut(), Some(tls_cfg), timeouts);
 
     let msix_label = if net.msix_enabled() { "MSI-X" } else { "poll" };
     let meta = RuntimeMetadata {
         net_desc: format!(
-            "{} ({io_mode}, {net_queues}q, {msix_label}, TLS 1.3 :{TLS_LISTEN_PORT}, zero-copy DMA, DHCP pending)",
+            "{} ({io_mode}, {net_queues}q, {msix_label}, tx_csum={tx_csum_on}, TLS 1.3 :{TLS_LISTEN_PORT}, UDP :{UDP_QUOTE_PORT}, DHCP pending)",
             net.driver_name()
         ),
         storage_desc: wal_label,
@@ -694,8 +761,8 @@ pub unsafe extern "efiapi" fn efi_main(
         .collect();
     let rng_seed = devices.rng_entropy;
 
-    // 5. Wire cross-core `MetalChannel`s for Cores `1..online_cores` and launch the
-    //    sharded `MetalExecutor` pool across all discovered CPU cores.
+    // 5. Wire cross-core `MetalChannel`s (and any secondary RSS `MetalNetWorkerSpec`s)
+    //    for Cores `1..online_cores`, then launch the sharded `MetalExecutor` pool.
     let mut ap_txs = Vec::with_capacity(aps_online);
     let mut ap_rxs = Vec::with_capacity(aps_online);
     let mut ap_shard_ptrs = Vec::with_capacity(aps_online);
@@ -705,9 +772,14 @@ pub unsafe extern "efiapi" fn efi_main(
         ap_rxs.push(MetalTakeCell::new(rx));
         ap_shard_ptrs.push(AtomicUsize::new(0));
     }
+    let ap_net_workers: Vec<MetalTakeCell<MetalNetWorkerSpec>> =
+        pool.workers.into_iter().map(MetalTakeCell::new).collect();
     let shared = Arc::new(TickerShared {
         dedicated_io_core,
+        io_mode,
+        stop_rss_workers: AtomicBool::new(false),
         ap_rxs,
+        ap_net_workers,
         ap_shard_ptrs,
     });
 
@@ -719,10 +791,14 @@ pub unsafe extern "efiapi" fn efi_main(
         final_tls_reqs,
         final_timeouts,
         final_wdt_pets,
+        final_udp_rx,
+        final_rx_pkts,
+        final_tx_pkts,
+        final_doorbells,
     ) = kernel.run_bsp_and_aps(
         Arc::clone(&shared),
         ap_shard_main,
-        move |_ctx, _shared| async move {
+        move |_ctx, bsp_shared| async move {
             let part0 = (!dedicated_io_core).then(|| {
                 spawn_local_actor(0, 1024, || PartitionActor {
                     state: PartitionState::new(0),
@@ -809,11 +885,13 @@ pub unsafe extern "efiapi" fn efi_main(
                                  coord: &CoordinatorState,
                                  server: &HttpWsServer,
                                  net: &MetalNetStack<'_>,
+                                 udp: &MetalUdpSocket,
                                  wdt_pets: u64|
              -> String {
                 format!(
-                    "ok driver={nic_driver} io_mode={io_mode} net_q={net_queues} cores={online_cores} compute_shards={compute_shards} ip={ip} port={LISTEN_PORT} tls_port={TLS_LISTEN_PORT} tls={tls_on} tls_reqs={} timeouts={} reports={} wal={} wal_recovered={} crash_recovered={crash_recovered_flag} wdt_pets={wdt_pets} ws={} msix={msix_on} msix_irqs={} ipi_irqs={}\n",
+                    "ok driver={nic_driver} io_mode={io_mode} net_q={net_queues} tx_csum={tx_csum_on} cores={online_cores} compute_shards={compute_shards} ip={ip} port={LISTEN_PORT} tls_port={TLS_LISTEN_PORT} udp_port={UDP_QUOTE_PORT} tls={tls_on} tls_reqs={} udp_rx={} timeouts={} reports={} wal={} wal_recovered={} crash_recovered={crash_recovered_flag} wdt_pets={wdt_pets} ws={} msix={msix_on} msix_irqs={} ipi_irqs={}\n",
                     server.tls_requests_served(),
+                    udp.rx_datagrams(),
                     server.timed_out_connections(),
                     coord.reports_published,
                     coord.wal_frames_persisted,
@@ -828,6 +906,7 @@ pub unsafe extern "efiapi" fn efi_main(
                                   coord: &CoordinatorState,
                                   server: &HttpWsServer,
                                   net: &MetalNetStack<'_>,
+                                  udp: &MetalUdpSocket,
                                   wal: &WalStore,
                                   wdt_pets: u64|
              -> String {
@@ -844,9 +923,30 @@ pub unsafe extern "efiapi" fn efi_main(
                      # HELP metal_net_queues Active hardware NIC RX/TX queue pairs.\n\
                      # TYPE metal_net_queues gauge\n\
                      metal_net_queues {net_queues}\n\
+                     # HELP metal_rss_net_workers Active secondary per-core RSS network workers.\n\
+                     # TYPE metal_rss_net_workers gauge\n\
+                     metal_rss_net_workers {rss_workers_count}\n\
+                     # HELP metal_net_tx_csum_offload Whether NIC hardware TX L4 checksum offload is enabled.\n\
+                     # TYPE metal_net_tx_csum_offload gauge\n\
+                     metal_net_tx_csum_offload {}\n\
                      # HELP metal_phys_ram_bytes Free physical RAM discovered at boot.\n\
                      # TYPE metal_phys_ram_bytes gauge\n\
                      metal_phys_ram_bytes {free_ram_bytes}\n\
+                     # HELP metal_net_rx_packets_total Total Ethernet frames received on Queue 0.\n\
+                     # TYPE metal_net_rx_packets_total counter\n\
+                     metal_net_rx_packets_total {}\n\
+                     # HELP metal_net_tx_packets_total Total Ethernet frames transmitted on Queue 0.\n\
+                     # TYPE metal_net_tx_packets_total counter\n\
+                     metal_net_tx_packets_total {}\n\
+                     # HELP metal_net_doorbell_rings_total Total RX + TX MMIO doorbell writes on Queue 0 (SPDK batched).\n\
+                     # TYPE metal_net_doorbell_rings_total counter\n\
+                     metal_net_doorbell_rings_total {}\n\
+                     # HELP metal_udp_rx_datagrams_total Total zero-copy UDP datagrams received on :9000.\n\
+                     # TYPE metal_udp_rx_datagrams_total counter\n\
+                     metal_udp_rx_datagrams_total {}\n\
+                     # HELP metal_udp_tx_datagrams_total Total zero-copy UDP datagrams transmitted on :9000.\n\
+                     # TYPE metal_udp_tx_datagrams_total counter\n\
+                     metal_udp_tx_datagrams_total {}\n\
                      # HELP metal_net_msix_irqs_total Total NIC PCIe MSI-X interrupts serviced.\n\
                      # TYPE metal_net_msix_irqs_total counter\n\
                      metal_net_msix_irqs_total {}\n\
@@ -894,6 +994,12 @@ pub unsafe extern "efiapi" fn efi_main(
                      metal_reports_published_total {}\n",
                     uptime_ms / 1000,
                     uptime_ms % 1000,
+                    u64::from(tx_csum_on),
+                    net.rx_packets(),
+                    net.tx_packets(),
+                    net.doorbell_rings(),
+                    udp.rx_datagrams(),
+                    udp.tx_datagrams(),
                     net.irq_count(),
                     ipi_irq_count(),
                     net.tx_drops(),
@@ -911,11 +1017,12 @@ pub unsafe extern "efiapi" fn efi_main(
             };
 
             let wdt_pets_now = watchdog.as_ref().map_or(0, |w| w.pet_count());
-            let mut health_line = format_health("pending", &coord, &server, &net, wdt_pets_now);
-            let mut metrics_text = format_metrics(0, &coord, &server, &net, &wal, wdt_pets_now);
+            let mut health_line = format_health("pending", &coord, &server, &net, &udp, wdt_pets_now);
+            let mut metrics_text =
+                format_metrics(0, &coord, &server, &net, &udp, &wal, wdt_pets_now);
 
             loop {
-                // 1. Advance `smoltcp` + DHCPv4 + optional static fallback.
+                // 1. Advance `smoltcp` (SPDK batched RX/TX doorbells) + DHCPv4 + SharedIpConfig.
                 let polled = net.poll();
                 let uptime_ms = polled.uptime_ms;
                 LAST_UPTIME_MS.store(uptime_ms, Ordering::Relaxed);
@@ -934,7 +1041,7 @@ pub unsafe extern "efiapi" fn efi_main(
                     match change {
                         IpChange::DhcpConfigured { cidr, router } => {
                             coord.meta.net_desc = format!(
-                                "{nic_driver} ({}, {io_mode}, {net_queues}q, {msix_label}, TLS 1.3 :{TLS_LISTEN_PORT}, zero-copy / mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
+                                "{nic_driver} ({}, {io_mode}, {net_queues}q, {msix_label}, tx_csum={tx_csum_on}, TLS 1.3 :{TLS_LISTEN_PORT}, UDP :{UDP_QUOTE_PORT} / mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
                                 cidr.address(),
                                 mac[0],
                                 mac[1],
@@ -944,9 +1051,11 @@ pub unsafe extern "efiapi" fn efi_main(
                                 mac[5]
                             );
                             let ip_s = format!("{}", cidr.address());
-                            health_line = format_health(&ip_s, &coord, &server, &net, wdt_pets);
-                            metrics_text =
-                                format_metrics(uptime_ms, &coord, &server, &net, &wal, wdt_pets);
+                            health_line =
+                                format_health(&ip_s, &coord, &server, &net, &udp, wdt_pets);
+                            metrics_text = format_metrics(
+                                uptime_ms, &coord, &server, &net, &udp, &wal, wdt_pets,
+                            );
                             if !banner_printed {
                                 banner_printed = true;
                                 let mut s = Serial16550::new(COM1_PORT);
@@ -956,7 +1065,7 @@ pub unsafe extern "efiapi" fn efi_main(
                                 );
                                 let _ = writeln!(
                                     s,
-                                    "[metal-ticker] READY http://{ip_s}:{LISTEN_PORT}/ https://{ip_s}:{TLS_LISTEN_PORT}/ (cores={online_cores}, compute_shards={compute_shards}, io_mode={io_mode}, net_q={net_queues}, driver={nic_driver}, msix={msix_on}, tls={tls_on}, wal={})",
+                                    "[metal-ticker] READY http://{ip_s}:{LISTEN_PORT}/ https://{ip_s}:{TLS_LISTEN_PORT}/ udp://{ip_s}:{UDP_QUOTE_PORT} (cores={online_cores}, compute_shards={compute_shards}, io_mode={io_mode}, net_q={net_queues}, tx_csum={tx_csum_on}, driver={nic_driver}, msix={msix_on}, tls={tls_on}, wal={})",
                                     wal.label()
                                 );
                             }
@@ -964,17 +1073,19 @@ pub unsafe extern "efiapi" fn efi_main(
                         IpChange::StaticFallback { cidr, .. } => {
                             let ip_s = format!("{}", cidr.address());
                             coord.meta.net_desc = format!(
-                                "{nic_driver} ({ip_s} static fallback, {io_mode}, {net_queues}q, TLS 1.3 :{TLS_LISTEN_PORT})"
+                                "{nic_driver} ({ip_s} static fallback, {io_mode}, {net_queues}q, tx_csum={tx_csum_on}, TLS 1.3 :{TLS_LISTEN_PORT}, UDP :{UDP_QUOTE_PORT})"
                             );
-                            health_line = format_health(&ip_s, &coord, &server, &net, wdt_pets);
-                            metrics_text =
-                                format_metrics(uptime_ms, &coord, &server, &net, &wal, wdt_pets);
+                            health_line =
+                                format_health(&ip_s, &coord, &server, &net, &udp, wdt_pets);
+                            metrics_text = format_metrics(
+                                uptime_ms, &coord, &server, &net, &udp, &wal, wdt_pets,
+                            );
                             if !banner_printed {
                                 banner_printed = true;
                                 let mut s = Serial16550::new(COM1_PORT);
                                 let _ = writeln!(
                                     s,
-                                    "[metal-ticker] READY http://{ip_s}:{LISTEN_PORT}/ https://{ip_s}:{TLS_LISTEN_PORT}/ (cores={online_cores}, compute_shards={compute_shards}, io_mode={io_mode}, net_q={net_queues}, driver={nic_driver}, msix={msix_on}, tls={tls_on}, fallback)"
+                                    "[metal-ticker] READY http://{ip_s}:{LISTEN_PORT}/ https://{ip_s}:{TLS_LISTEN_PORT}/ udp://{ip_s}:{UDP_QUOTE_PORT} (cores={online_cores}, compute_shards={compute_shards}, io_mode={io_mode}, net_q={net_queues}, tx_csum={tx_csum_on}, driver={nic_driver}, msix={msix_on}, tls={tls_on}, fallback)"
                                 );
                             }
                         }
@@ -982,11 +1093,48 @@ pub unsafe extern "efiapi" fn efi_main(
                     }
                 }
 
-                // 2. Refresh dynamic health/metrics telemetry and poll HTTP/HTTPS/WS.
+                // 2a. Zero-copy bare-metal UDP :9000 quote/ping fast path.
+                let mut udp_replies: Vec<(smoltcp::wire::IpEndpoint, String)> = Vec::new();
+                while let Some((ep, reply)) =
+                    udp.try_recv_in_place(net.sockets_mut(), |payload, ep| {
+                        let req = core::str::from_utf8(payload).unwrap_or("").trim();
+                        let reply = if req.eq_ignore_ascii_case("PING") {
+                            format!(
+                                "PONG core=0 driver={nic_driver} io_mode={io_mode} tx_csum={tx_csum_on}\n"
+                            )
+                        } else if req.eq_ignore_ascii_case("HEALTH") {
+                            health_line.clone()
+                        } else if let Some(rep) = &coord.latest_report
+                            && let Some(top1) = rep.top.first()
+                        {
+                            format!(
+                                "QUOTE leader={} vol={} vwap_cents={} reports={} core=0\n",
+                                top1.ticker, top1.volume, top1.vwap_cents, coord.reports_published
+                            )
+                        } else {
+                            format!("QUOTE pending reports={} core=0\n", coord.reports_published)
+                        };
+                        (ep, reply)
+                    })
+                {
+                    udp_replies.push((ep, reply));
+                }
+                let had_udp = !udp_replies.is_empty();
+                for (ep, reply) in udp_replies {
+                    let _ = udp.try_send(net.sockets_mut(), ep, reply.as_bytes());
+                }
+
+                // 2b. Refresh dynamic health/metrics telemetry and poll HTTP/HTTPS/WS.
                 let ip_str = net
                     .leased_ip()
                     .map(|c| format!("{}", c.address()))
                     .unwrap_or_else(|| String::from("pending"));
+                if had_udp {
+                    let wdt_pets = watchdog.as_ref().map_or(0, |w| w.pet_count());
+                    health_line = format_health(&ip_str, &coord, &server, &net, &udp, wdt_pets);
+                    metrics_text =
+                        format_metrics(uptime_ms, &coord, &server, &net, &udp, &wal, wdt_pets);
+                }
                 let prev_timeouts = server.timed_out_connections();
                 let prev_tls_reqs = server.tls_requests_served();
                 let prev_total_reqs = server.total_requests_served();
@@ -1005,9 +1153,9 @@ pub unsafe extern "efiapi" fn efi_main(
                     || server.total_requests_served() != prev_total_reqs
                 {
                     let wdt_pets = watchdog.as_ref().map_or(0, |w| w.pet_count());
-                    health_line = format_health(&ip_str, &coord, &server, &net, wdt_pets);
+                    health_line = format_health(&ip_str, &coord, &server, &net, &udp, wdt_pets);
                     metrics_text =
-                        format_metrics(uptime_ms, &coord, &server, &net, &wal, wdt_pets);
+                        format_metrics(uptime_ms, &coord, &server, &net, &udp, &wal, wdt_pets);
                 }
                 let had_injected_trades = !fx.injected_trades.is_empty();
                 for trade in fx.injected_trades {
@@ -1060,9 +1208,9 @@ pub unsafe extern "efiapi" fn efi_main(
                     latest_snap_json = coord.to_snapshot_json();
                     latest_ws_json = coord.to_ws_event_json();
                     let wdt_pets = watchdog.as_ref().map_or(0, |w| w.pet_count());
-                    health_line = format_health(&ip_str, &coord, &server, &net, wdt_pets);
+                    health_line = format_health(&ip_str, &coord, &server, &net, &udp, wdt_pets);
                     metrics_text =
-                        format_metrics(uptime_ms, &coord, &server, &net, &wal, wdt_pets);
+                        format_metrics(uptime_ms, &coord, &server, &net, &udp, &wal, wdt_pets);
                     server.broadcast_ws_text(&latest_ws_json);
                 }
 
@@ -1081,6 +1229,7 @@ pub unsafe extern "efiapi" fn efi_main(
                     if let Some(ref mut wdt) = watchdog {
                         wdt.disable(&ecam);
                     }
+                    bsp_shared.stop_rss_workers.store(true, Ordering::Release);
                     for tx in &ap_txs {
                         let _ = tx.try_send(ShardCmd::Stop);
                     }
@@ -1097,10 +1246,14 @@ pub unsafe extern "efiapi" fn efi_main(
                         server.tls_requests_served(),
                         server.timed_out_connections(),
                         wdt_pets,
+                        udp.rx_datagrams(),
+                        net.rx_packets(),
+                        net.tx_packets(),
+                        net.doorbell_rings(),
                     );
                 }
 
-                if polled.socket_changed || flush_changed || had_injected_trades {
+                if polled.socket_changed || flush_changed || had_injected_trades || had_udp {
                     yield_now().await;
                 } else {
                     let next_trade_ms =
@@ -1132,7 +1285,9 @@ pub unsafe extern "efiapi" fn efi_main(
         let mut s = Serial16550::new(COM1_PORT);
         let _ = writeln!(
             s,
-            "[metal-ticker] shutdown summary: cores={online_cores}, compute_shards={compute_shards}, ap_shards={distinct_ap_shards}, io_mode={io_mode}, net_q={net_queues}, reports={final_reports}, tls_reqs={final_tls_reqs}, timeouts={final_timeouts}, wdt_pets={final_wdt_pets}, crash_recovered={crash_recovered_flag}, msix_irqs={final_msix_irqs}, ipi_irqs={}, tx_drops={final_tx_drops}",
+            "[metal-ticker] shutdown summary: cores={online_cores}, compute_shards={compute_shards}, ap_shards={distinct_ap_shards}, io_mode={io_mode}, net_q={net_queues}, tx_csum={tx_csum_on}, reports={final_reports}, tls_reqs={final_tls_reqs}, udp_rx={final_udp_rx}, timeouts={final_timeouts}, wdt_pets={final_wdt_pets}, crash_recovered={crash_recovered_flag}, pkts={}/{}, doorbells={final_doorbells}, msix_irqs={final_msix_irqs}, ipi_irqs={}, tx_drops={final_tx_drops}",
+            final_rx_pkts,
+            final_tx_pkts,
             ipi_irq_count()
         );
         let _ = writeln!(s, "GLOMMIO_METAL_TICKER_SMOKE_PASS");
@@ -1149,6 +1304,10 @@ pub unsafe extern "efiapi" fn efi_main(
             final_tls_reqs,
             final_timeouts,
             final_wdt_pets,
+            final_udp_rx,
+            final_rx_pkts,
+            final_tx_pkts,
+            final_doorbells,
             distinct_ap_shards,
         );
         // SAFETY: CPL 0 permanent halt on clean exit.
