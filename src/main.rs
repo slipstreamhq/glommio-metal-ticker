@@ -32,8 +32,8 @@ use core::{
 
 use actor_core::{Actor, ActorContext, ExitReason, LocalReplyTo};
 use glommio_metal_drivers::{
-    ConnTimeoutConfig, EcamRegion, IpChange, MetalBlockDevice, MetalDevices, MetalNetStack,
-    MetalTimeProvider, MsixRoute, NetStackConfig, ProbeConfig, build_tls13_server_config,
+    ConnTimeoutConfig, EcamRegion, IoTopologyPolicy, IpChange, MetalBlockDevice, MetalDevices,
+    MetalNetStack, MetalTimeProvider, NetStackConfig, ProbeConfig, build_tls13_server_config,
     collect_pci_mmio_ranges, generate_self_signed_ed25519, seed_metal_rng,
 };
 use glommio_metal_hal::{
@@ -69,9 +69,6 @@ use crate::{
 
 #[global_allocator]
 static GLOBAL_ALLOC: ShardAlloc = ShardAlloc::new();
-
-/// Device IRQ slot bound to the NIC's PCIe MSI-X RX vector (`0x40`).
-const NET_IRQ_SLOT: u8 = 0;
 
 /// Base wall-clock epoch (Dec 2025, inside the 2025..2035 TLS certificate validity window).
 const BASE_EPOCH_MS: u64 = 1_766_000_000_000;
@@ -296,6 +293,7 @@ enum ShardCmd {
 }
 
 struct TickerShared {
+    dedicated_io_core: bool,
     ap_rxs: Vec<MetalTakeCell<MetalReceiver<ShardCmd>>>,
     ap_shard_ptrs: Vec<AtomicUsize>,
 }
@@ -304,9 +302,14 @@ struct TickerShared {
 async fn ap_shard_main(ctx: ShardContext, shared: Arc<TickerShared>) {
     let shard_idx = ctx.shard_index();
     let ap_slot = shard_idx - 1;
+    let partition_id = if shared.dedicated_io_core {
+        ap_slot
+    } else {
+        shard_idx
+    };
     let (actor_ref, actor_task) =
-        spawn_local_actor(shard_idx as u16, 1024, move || PartitionActor {
-            state: PartitionState::new(shard_idx),
+        spawn_local_actor(partition_id as u16, 1024, move || PartitionActor {
+            state: PartitionState::new(partition_id),
         });
     shared.ap_shard_ptrs[ap_slot].store(ctx.alloc_shard_ptr(), Ordering::Release);
 
@@ -330,7 +333,7 @@ async fn ap_shard_main(ctx: ShardContext, shared: Arc<TickerShared>) {
                     let summary = actor_ref
                         .ask(PartitionMsg::Snapshot)
                         .await
-                        .unwrap_or_else(|_| PartitionState::new(shard_idx).window_summary());
+                        .unwrap_or_else(|_| PartitionState::new(partition_id).window_summary());
                     let _ = reply.send(summary);
                 }
                 ShardCmd::Stop => stop = true,
@@ -406,20 +409,36 @@ pub unsafe extern "efiapi" fn efi_main(
         pci_devices.len()
     );
 
-    // 4. Auto-probe NIC (AWS ENA or VirtIO-Net with MSI-X), VirtIO-RNG, and scratch WAL
-    //    storage (pipelined PCIe NVMe or VirtIO-Blk).
-    let net_route = MsixRoute::new(
-        kernel.bsp_apic_id(),
-        device_irq_vector(NET_IRQ_SLOT).expect("valid IRQ slot"),
-    );
-    let probe_cfg = ProbeConfig::default()
-        .with_net_msix(net_route)
-        .with_nvme_queues(online_cores as u16)
-        .with_initial_seed(kernel.boot_tsc());
+    // 4. Policy-driven PCIe auto-probe (`IoTopologyPolicy::Auto`):
+    //    automatically selects `mq-per-core` (multi-queue RSS + per-core MSI-X),
+    //    `sq-dedicated-io` (>= 8 cores with a 1-queue NIC, isolating IRQs on Core 0),
+    //    or `sq-shared-bsp` (1..7 cores with a 1-queue NIC), plus VirtIO-RNG and
+    //    pipelined PCIe NVMe / VirtIO-Blk WAL storage.
+    let probe_cfg = ProbeConfig::default().with_initial_seed(kernel.boot_tsc());
     let devices = kernel.with_frame_provider(|pages| {
-        // SAFETY: All PCIe BARs mapped UC MMIO by `harden_and_boot_smp`; IDT active for `net_route`.
-        unsafe { MetalDevices::probe(&ecam, &pci_devices, kernel.direct_map(), pages, probe_cfg) }
+        // SAFETY: All PCIe BARs mapped UC MMIO by `harden_and_boot_smp`; IDT active for `0x40..=0x7F`.
+        unsafe {
+            MetalDevices::probe_with_policy(
+                &ecam,
+                &pci_devices,
+                kernel.direct_map(),
+                pages,
+                probe_cfg,
+                IoTopologyPolicy::Auto,
+                kernel.apic_ids(),
+                device_irq_vector,
+            )
+        }
     });
+
+    let topology = devices.topology;
+    let io_mode = topology.label();
+    let net_queues = topology.net_queue_count;
+    let dedicated_io_core = topology.is_dedicated_io_core();
+    let compute_shards = topology.compute_core_indices.len().max(1);
+    let primary_irq_slot = topology.net_irq_slots.first().copied().unwrap_or(0);
+    // Retain secondary per-core NIC queues (when `mq-per-core` is active) for the unikernel's lifetime.
+    let _extra_nics = devices.extra_nics;
 
     let nic = devices
         .nic
@@ -431,6 +450,11 @@ pub unsafe extern "efiapi" fn efi_main(
         nic.msix_enabled(),
         devices.ena_tx_placement,
         devices.rng_hardware_seeded
+    );
+    let _ = writeln!(
+        serial,
+        "[metal-ticker] I/O topology: mode={io_mode}, net_q={net_queues}, nvme_q={}, io_core={}, compute_shards={compute_shards} (dedicated_io={dedicated_io_core})",
+        topology.nvme_queue_count, topology.io_core_index
     );
 
     // Seed pure-Rust TLS 1.3 CSPRNG from VirtIO-RNG + RDTSC + MAC, then mint an
@@ -474,13 +498,16 @@ pub unsafe extern "efiapi" fn efi_main(
     #[cfg(not(feature = "qemu-exit"))]
     let timeouts = ConnTimeoutConfig::default();
 
-    let mut net = MetalNetStack::new(nic, NetStackConfig::new(devices.rng_entropy, NET_IRQ_SLOT));
+    let mut net = MetalNetStack::new(
+        nic,
+        NetStackConfig::new(devices.rng_entropy, primary_irq_slot),
+    );
     let mut server = HttpWsServer::new(net.sockets_mut(), Some(tls_cfg), timeouts);
 
     let msix_label = if net.msix_enabled() { "MSI-X" } else { "poll" };
     let meta = RuntimeMetadata {
         net_desc: format!(
-            "{} ({msix_label}, TLS 1.3 :{TLS_LISTEN_PORT}, zero-copy DMA, DHCP pending)",
+            "{} ({io_mode}, {net_queues}q, {msix_label}, TLS 1.3 :{TLS_LISTEN_PORT}, zero-copy DMA, DHCP pending)",
             net.driver_name()
         ),
         storage_desc: wal_label,
@@ -489,9 +516,19 @@ pub unsafe extern "efiapi" fn efi_main(
             online_cores,
             kernel.free_bytes() / (1024 * 1024)
         ),
-        target_desc: format!("x86_64-unknown-uefi (zero-Linux, {online_cores}vCPU SMP)"),
+        target_desc: format!("x86_64-unknown-uefi (zero-Linux, {online_cores}vCPU, {io_mode})"),
     };
-    let shard_apic_ids = kernel.apic_ids().to_vec();
+    let all_apic_ids = kernel.apic_ids();
+    let compute_apic_ids: Vec<u32> = topology
+        .compute_core_indices
+        .iter()
+        .map(|&core_idx| {
+            all_apic_ids
+                .get(core_idx)
+                .copied()
+                .unwrap_or(core_idx as u32)
+        })
+        .collect();
     let rng_seed = devices.rng_entropy;
 
     // 5. Wire cross-core `MetalChannel`s for Cores `1..online_cores` and launch the
@@ -506,6 +543,7 @@ pub unsafe extern "efiapi" fn efi_main(
         ap_shard_ptrs.push(AtomicUsize::new(0));
     }
     let shared = Arc::new(TickerShared {
+        dedicated_io_core,
         ap_rxs,
         ap_shard_ptrs,
     });
@@ -515,21 +553,27 @@ pub unsafe extern "efiapi" fn efi_main(
             Arc::clone(&shared),
             ap_shard_main,
             move |_ctx, _shared| async move {
-                let (part0_ref, part0_task) = spawn_local_actor(0, 1024, || PartitionActor {
-                    state: PartitionState::new(0),
+                let part0 = (!dedicated_io_core).then(|| {
+                    spawn_local_actor(0, 1024, || PartitionActor {
+                        state: PartitionState::new(0),
+                    })
                 });
 
                 let dispatch_trade = |trade: TradeEvent| {
-                    let p = trade.partition % online_cores;
-                    if p == 0 {
-                        let _ = part0_ref.try_tell(PartitionMsg::Trade(trade));
+                    let p = trade.partition % compute_shards;
+                    if let Some((ref part0_ref, _)) = part0 {
+                        if p == 0 {
+                            let _ = part0_ref.try_tell(PartitionMsg::Trade(trade));
+                        } else {
+                            let _ = ap_txs[p - 1].try_send(ShardCmd::Trade(trade));
+                        }
                     } else {
-                        let _ = ap_txs[p - 1].try_send(ShardCmd::Trade(trade));
+                        let _ = ap_txs[p].try_send(ShardCmd::Trade(trade));
                     }
                 };
 
-                let mut generator = TradeGenerator::new(rng_seed, online_cores);
-                let mut coord = CoordinatorState::new(meta, online_cores, shard_apic_ids);
+                let mut generator = TradeGenerator::new(rng_seed, compute_shards);
+                let mut coord = CoordinatorState::new(meta, compute_shards, compute_apic_ids);
                 if recovery.frames_recovered > 0 {
                     coord.restore_from_wal(
                         recovery.frames_recovered,
@@ -546,11 +590,11 @@ pub unsafe extern "efiapi" fn efi_main(
                 let mut last_slide_ms = 0u64;
                 let mut banner_printed = false;
 
-                // Pre-warm every universe symbol and every online core shard on boot.
-                let seed_rounds = TICKER_UNIVERSE.len().max(online_cores);
+                // Pre-warm every universe symbol and every compute shard on boot.
+                let seed_rounds = TICKER_UNIVERSE.len().max(compute_shards);
                 for i in 0..seed_rounds {
                     let mut t = generator.trade_for_universe_idx(i, BASE_EPOCH_MS);
-                    t.partition = i % online_cores;
+                    t.partition = i % compute_shards;
                     coord.trades_generated += 1;
                     dispatch_trade(t);
                 }
@@ -561,15 +605,17 @@ pub unsafe extern "efiapi" fn efi_main(
                 }
                 yield_now().await;
 
-                // Parallel fan-out / fan-in initial snapshot across all online cores.
+                // Parallel fan-out / fan-in initial snapshot across all compute shards.
                 let mut init_rxs = Vec::with_capacity(ap_txs.len());
                 for tx in &ap_txs {
                     let (rtx, rrx) = metal_oneshot();
                     let _ = tx.try_send(ShardCmd::Snapshot(rtx));
                     init_rxs.push(rrx);
                 }
-                let mut init_summaries = Vec::with_capacity(online_cores);
-                if let Ok(s0) = part0_ref.ask(PartitionMsg::Snapshot).await {
+                let mut init_summaries = Vec::with_capacity(compute_shards);
+                if let Some((ref part0_ref, _)) = part0
+                    && let Ok(s0) = part0_ref.ask(PartitionMsg::Snapshot).await
+                {
                     init_summaries.push(s0);
                 }
                 for rrx in init_rxs {
@@ -592,7 +638,7 @@ pub unsafe extern "efiapi" fn efi_main(
                                      net: &MetalNetStack<'_>|
                  -> String {
                     format!(
-                        "ok driver={nic_driver} cores={online_cores} ip={ip} port={LISTEN_PORT} tls_port={TLS_LISTEN_PORT} tls={tls_on} tls_reqs={} timeouts={} reports={} wal={} wal_recovered={} ws={} msix={msix_on} msix_irqs={} ipi_irqs={}\n",
+                        "ok driver={nic_driver} io_mode={io_mode} net_q={net_queues} cores={online_cores} compute_shards={compute_shards} ip={ip} port={LISTEN_PORT} tls_port={TLS_LISTEN_PORT} tls={tls_on} tls_reqs={} timeouts={} reports={} wal={} wal_recovered={} ws={} msix={msix_on} msix_irqs={} ipi_irqs={}\n",
                         server.tls_requests_served(),
                         server.timed_out_connections(),
                         coord.reports_published,
@@ -615,7 +661,7 @@ pub unsafe extern "efiapi" fn efi_main(
                         match change {
                             IpChange::DhcpConfigured { cidr, router } => {
                                 coord.meta.net_desc = format!(
-                                    "{nic_driver} ({}, {msix_label}, TLS 1.3 :{TLS_LISTEN_PORT}, zero-copy / mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
+                                    "{nic_driver} ({}, {io_mode}, {net_queues}q, {msix_label}, TLS 1.3 :{TLS_LISTEN_PORT}, zero-copy / mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
                                     cidr.address(),
                                     mac[0],
                                     mac[1],
@@ -635,7 +681,7 @@ pub unsafe extern "efiapi" fn efi_main(
                                     );
                                     let _ = writeln!(
                                         s,
-                                        "[metal-ticker] READY http://{ip_s}:{LISTEN_PORT}/ https://{ip_s}:{TLS_LISTEN_PORT}/ (cores={online_cores}, driver={nic_driver}, msix={msix_on}, tls={tls_on}, wal={})",
+                                        "[metal-ticker] READY http://{ip_s}:{LISTEN_PORT}/ https://{ip_s}:{TLS_LISTEN_PORT}/ (cores={online_cores}, compute_shards={compute_shards}, io_mode={io_mode}, net_q={net_queues}, driver={nic_driver}, msix={msix_on}, tls={tls_on}, wal={})",
                                         wal.label()
                                     );
                                 }
@@ -643,7 +689,7 @@ pub unsafe extern "efiapi" fn efi_main(
                             IpChange::StaticFallback { cidr, .. } => {
                                 let ip_s = format!("{}", cidr.address());
                                 coord.meta.net_desc = format!(
-                                    "{nic_driver} ({ip_s} static fallback, TLS 1.3 :{TLS_LISTEN_PORT})"
+                                    "{nic_driver} ({ip_s} static fallback, {io_mode}, {net_queues}q, TLS 1.3 :{TLS_LISTEN_PORT})"
                                 );
                                 health_line = format_health(&ip_s, &coord, &server, &net);
                                 if !banner_printed {
@@ -651,7 +697,7 @@ pub unsafe extern "efiapi" fn efi_main(
                                     let mut s = Serial16550::new(COM1_PORT);
                                     let _ = writeln!(
                                         s,
-                                        "[metal-ticker] READY http://{ip_s}:{LISTEN_PORT}/ https://{ip_s}:{TLS_LISTEN_PORT}/ (cores={online_cores}, driver={nic_driver}, msix={msix_on}, tls={tls_on}, fallback)"
+                                        "[metal-ticker] READY http://{ip_s}:{LISTEN_PORT}/ https://{ip_s}:{TLS_LISTEN_PORT}/ (cores={online_cores}, compute_shards={compute_shards}, io_mode={io_mode}, net_q={net_queues}, driver={nic_driver}, msix={msix_on}, tls={tls_on}, fallback)"
                                     );
                                 }
                             }
@@ -669,7 +715,7 @@ pub unsafe extern "efiapi" fn efi_main(
                     let fx = server.poll(
                         net.sockets_mut(),
                         wall_ms,
-                        online_cores,
+                        compute_shards,
                         &latest_snap_json,
                         &latest_ws_json,
                         &health_line,
@@ -688,7 +734,7 @@ pub unsafe extern "efiapi" fn efi_main(
                         shutdown_at_ms = Some(uptime_ms);
                     }
 
-                    // 3. Emit synthetic trades every 100 ms across all `online_cores`.
+                    // 3. Emit synthetic trades every 100 ms across all compute shards.
                     if uptime_ms.saturating_sub(last_trade_ms) >= 100 {
                         last_trade_ms = uptime_ms;
                         for _ in 0..8 {
@@ -707,8 +753,10 @@ pub unsafe extern "efiapi" fn efi_main(
                             let _ = tx.try_send(ShardCmd::Snapshot(rtx));
                             rxs.push(rrx);
                         }
-                        let mut summaries = Vec::with_capacity(online_cores);
-                        if let Ok(s0) = part0_ref.ask(PartitionMsg::Snapshot).await {
+                        let mut summaries = Vec::with_capacity(compute_shards);
+                        if let Some((ref part0_ref, _)) = part0
+                            && let Ok(s0) = part0_ref.ask(PartitionMsg::Snapshot).await
+                        {
                             summaries.push(s0);
                         }
                         for rrx in rxs {
@@ -736,9 +784,11 @@ pub unsafe extern "efiapi" fn efi_main(
                             let _ = tx.try_send(ShardCmd::Stop);
                         }
                         drop(ap_txs);
-                        let _ = part0_ref.tell(PartitionMsg::Stop).await;
-                        let exit = part0_task.await;
-                        debug_assert_eq!(exit, ExitReason::Normal);
+                        if let Some((part0_ref, part0_task)) = part0 {
+                            let _ = part0_ref.tell(PartitionMsg::Stop).await;
+                            let exit = part0_task.await;
+                            debug_assert_eq!(exit, ExitReason::Normal);
+                        }
                         break (
                             coord.reports_published,
                             net.tx_drops(),
@@ -776,7 +826,7 @@ pub unsafe extern "efiapi" fn efi_main(
         let mut s = Serial16550::new(COM1_PORT);
         let _ = writeln!(
             s,
-            "[metal-ticker] shutdown summary: cores={online_cores}, ap_shards={distinct_ap_shards}, reports={final_reports}, tls_reqs={final_tls_reqs}, timeouts={final_timeouts}, msix_irqs={final_msix_irqs}, ipi_irqs={}, tx_drops={final_tx_drops}",
+            "[metal-ticker] shutdown summary: cores={online_cores}, compute_shards={compute_shards}, ap_shards={distinct_ap_shards}, io_mode={io_mode}, net_q={net_queues}, reports={final_reports}, tls_reqs={final_tls_reqs}, timeouts={final_timeouts}, msix_irqs={final_msix_irqs}, ipi_irqs={}, tx_drops={final_tx_drops}",
             ipi_irq_count()
         );
         let _ = writeln!(s, "GLOMMIO_METAL_TICKER_SMOKE_PASS");

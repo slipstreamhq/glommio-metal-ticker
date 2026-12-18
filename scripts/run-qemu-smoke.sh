@@ -13,6 +13,13 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SMP_CORES="${1:-4}"
+if [[ "$SMP_CORES" -ge 8 ]]; then
+    EXPECTED_IO_MODE="sq-dedicated-io"
+    EXPECTED_SHARDS=$((SMP_CORES - 1))
+else
+    EXPECTED_IO_MODE="sq-shared-bsp"
+    EXPECTED_SHARDS="$SMP_CORES"
+fi
 TARGET="x86_64-unknown-uefi"
 EFI_BIN="$ROOT_DIR/target/$TARGET/debug/glommio-metal-ticker.efi"
 
@@ -131,7 +138,10 @@ curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/app.js" | grep -q "connect
 HEALTH="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/health")"
 echo "    GET /health -> $HEALTH"
 grep -q "ok driver=virtio-net" <<<"$HEALTH"
+grep -q "io_mode=${EXPECTED_IO_MODE}" <<<"$HEALTH"
+grep -q "net_q=1" <<<"$HEALTH"
 grep -q "cores=${SMP_CORES}" <<<"$HEALTH"
+grep -q "compute_shards=${EXPECTED_SHARDS}" <<<"$HEALTH"
 grep -q "msix=true" <<<"$HEALTH"
 grep -q "tls=true" <<<"$HEALTH"
 
@@ -167,7 +177,7 @@ print(
 PY
 
 echo "==> Checking pure-Rust no_std TLS 1.3 HTTPS + WSS (:8443 via OpenSSL/Python ssl)..."
-python3 - "$HOST_TLS_PORT" "$SMP_CORES" <<'PY'
+python3 - "$HOST_TLS_PORT" "$EXPECTED_SHARDS" <<'PY'
 import base64, hashlib, json, os, socket, ssl, struct, sys
 
 port = int(sys.argv[1])
@@ -268,13 +278,18 @@ echo "    POST /api/trade -> $TRADE_RESP"
 grep -q '"accepted":true' <<<"$TRADE_RESP"
 
 STATUS_JSON="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/api/status")"
-BOOT1_REPORTS="$(python3 - "$STATUS_JSON" "$SMP_CORES" <<'PY'
+BOOT1_REPORTS="$(python3 - "$STATUS_JSON" "$EXPECTED_SHARDS" "$EXPECTED_IO_MODE" <<'PY'
 import json, sys
 s = json.loads(sys.argv[1])
-expected_cores = int(sys.argv[2])
-assert s["config"]["partitions"] == expected_cores
-assert s["config"]["shards"] == expected_cores
-assert len(s["partitions"]) == expected_cores
+expected_shards = int(sys.argv[2])
+expected_mode = sys.argv[3]
+assert s["config"]["partitions"] == expected_shards, (s["config"]["partitions"], expected_shards)
+assert s["config"]["shards"] == expected_shards, (s["config"]["shards"], expected_shards)
+assert len(s["partitions"]) == expected_shards, (len(s["partitions"]), expected_shards)
+if expected_mode == "sq-dedicated-io":
+    # Prove Core 0 (APIC 0) is excluded from compute shards in sq-dedicated-io mode!
+    apics = [p["apic_id"] for p in s["partitions"]]
+    assert 0 not in apics, f"Core 0 (APIC 0) must not host compute shards in sq-dedicated-io: {apics}"
 for p in s["partitions"]:
     assert p["records_consumed"] >= 1, f"core/shard {p['partition']} consumed 0 trades!"
 assert s["reports_published"] >= 1
@@ -284,7 +299,7 @@ assert len(s["latest_report"]["top"]) >= 1
 print(s["reports_published"])
 PY
 )"
-echo "    GET /api/status (Boot #1) -> cores=${SMP_CORES}, reports=${BOOT1_REPORTS}"
+echo "    GET /api/status (Boot #1) -> cores=${SMP_CORES}, compute_shards=${EXPECTED_SHARDS}, io_mode=${EXPECTED_IO_MODE}, reports=${BOOT1_REPORTS}"
 
 echo "==> Triggering clean Boot #1 shutdown..."
 shutdown_qemu "$HOST_PORT"
@@ -294,7 +309,8 @@ cat "$LOG_FILE"
 
 grep -q "GLOMMIO_METAL_TICKER_SMOKE_PASS" "$LOG_FILE"
 grep -q "Hardened W\^X CR3 active" "$LOG_FILE"
-grep -q "cores=${SMP_CORES}, ap_shards=$((SMP_CORES - 1))" "$LOG_FILE"
+grep -q "I/O topology: mode=${EXPECTED_IO_MODE}, net_q=1" "$LOG_FILE"
+grep -q "cores=${SMP_CORES}, compute_shards=${EXPECTED_SHARDS}, ap_shards=$((SMP_CORES - 1))" "$LOG_FILE"
 grep -q "tls_reqs=[1-9]" "$LOG_FILE"
 grep -q "timeouts=[1-9]" "$LOG_FILE"
 grep -q "msix_irqs=[1-9]" "$LOG_FILE"
@@ -334,4 +350,4 @@ cat "$LOG_FILE2"
 grep -q "recovered=[1-9][0-9]* slides" "$LOG_FILE2"
 grep -q "GLOMMIO_METAL_TICKER_SMOKE_PASS" "$LOG_FILE2"
 
-echo "==> glommio-metal-ticker Item #4 (TLS 1.3 + Slowloris Timeouts + Cold-Boot NVMe WAL Recovery) PASSED!"
+echo "==> glommio-metal-ticker Items #4 + #5 (TLS 1.3 + WAL Recovery + Auto I/O Topology ${EXPECTED_IO_MODE}) PASSED!"
