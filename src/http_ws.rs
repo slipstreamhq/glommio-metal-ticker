@@ -116,10 +116,12 @@ impl HttpWsServer {
 
     /// Advances all HTTP and WebSocket connections by reading incoming bytes,
     /// dispatching requests, and draining outbound buffers.
+    #[allow(clippy::too_many_arguments)]
     pub fn poll(
         &mut self,
         sockets: &mut SocketSet<'_>,
         now_ms: u64,
+        num_partitions: usize,
         latest_snapshot_json: &str,
         latest_ws_event_json: &str,
         health_line: &str,
@@ -177,6 +179,7 @@ impl HttpWsServer {
                                 req_head,
                                 body,
                                 now_ms,
+                                num_partitions,
                                 latest_snapshot_json,
                                 latest_ws_event_json,
                                 health_line,
@@ -260,6 +263,7 @@ fn handle_http_request(
     req_head: &str,
     body: &str,
     now_ms: u64,
+    num_partitions: usize,
     latest_snapshot_json: &str,
     latest_ws_event_json: &str,
     health_line: &str,
@@ -343,7 +347,7 @@ fn handle_http_request(
             queue_http_response(slot, "200 OK", "text/plain", health_line.as_bytes());
         }
         ("POST", "/api/trade") => {
-            if let Some(trade) = parse_trade_json(body, now_ms) {
+            if let Some(trade) = parse_trade_json(body, now_ms, num_partitions) {
                 let ack = format!(
                     "{{\"accepted\":true,\"ticker\":\"{}\",\"partition\":{}}}\n",
                     trade.ticker, trade.partition

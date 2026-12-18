@@ -3,11 +3,8 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 use core::fmt::Write as _;
-
-/// Number of actor partitions processing trades independently.
-pub const NUM_PARTITIONS: usize = 4;
 
 /// Sliding window length in milliseconds (30 seconds).
 pub const WINDOW_MS: u64 = 30_000;
@@ -21,25 +18,43 @@ const MAX_BUCKETS: usize = 30;
 /// Maximum recent slide summaries kept in history.
 const MAX_HISTORY: usize = 16;
 
-/// Seed universe of 16 liquid tickers distributed across 4 partitions.
-pub const TICKER_UNIVERSE: &[(&str, u64, usize)] = &[
-    ("NVDA", 14_250, 0),
-    ("AAPL", 23_480, 0),
-    ("MSFT", 44_120, 0),
-    ("AMD", 15_640, 0),
-    ("AMZN", 21_890, 1),
-    ("META", 61_200, 1),
-    ("AVGO", 18_750, 1),
-    ("ORCL", 17_420, 1),
-    ("GOOGL", 19_110, 2),
-    ("TSLA", 35_800, 2),
-    ("NFLX", 91_450, 2),
-    ("PLTR", 6_980, 2),
-    ("JPM", 24_360, 3),
-    ("ARM", 14_920, 3),
-    ("INTC", 2_410, 3),
-    ("SNOW", 16_830, 3),
+/// Seed universe of 16 liquid tickers dynamically sharded across `N` online cores.
+pub const TICKER_UNIVERSE: &[(&str, u64)] = &[
+    ("NVDA", 14_250),
+    ("AAPL", 23_480),
+    ("MSFT", 44_120),
+    ("AMD", 15_640),
+    ("AMZN", 21_890),
+    ("META", 61_200),
+    ("AVGO", 18_750),
+    ("ORCL", 17_420),
+    ("GOOGL", 19_110),
+    ("TSLA", 35_800),
+    ("NFLX", 91_450),
+    ("PLTR", 6_980),
+    ("JPM", 24_360),
+    ("ARM", 14_920),
+    ("INTC", 2_410),
+    ("SNOW", 16_830),
 ];
+
+/// Deterministically maps a stock symbol to a partition / hardware core index in
+/// `0..num_partitions`.
+pub fn partition_for_ticker(sym: &str, num_partitions: usize) -> usize {
+    if num_partitions <= 1 {
+        return 0;
+    }
+    if let Some(idx) = TICKER_UNIVERSE.iter().position(|(s, _)| *s == sym) {
+        return idx % num_partitions;
+    }
+    // 64-bit FNV-1a hash for custom externally injected ticker symbols.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in sym.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (hash as usize) % num_partitions
+}
 
 /// Fast `#![no_std]` XorShift64* pseudo-random number generator.
 #[derive(Debug, Clone)]
@@ -86,7 +101,7 @@ impl Rng64 {
 pub struct TradeEvent {
     /// Stock ticker symbol (e.g. `"NVDA"`).
     pub ticker: String,
-    /// Partition index (`0..NUM_PARTITIONS`).
+    /// Partition / shard index (`0..num_partitions`).
     pub partition: usize,
     /// Execution price in US cents.
     pub price_cents: u64,
@@ -101,36 +116,29 @@ pub struct TradeEvent {
 pub struct TradeGenerator {
     rng: Rng64,
     prices: [u64; 16],
+    num_partitions: usize,
 }
 
 impl TradeGenerator {
-    /// Initializes a trade generator with baseline prices and hardware entropy `seed`.
-    pub fn new(seed: u64) -> Self {
+    /// Initializes a trade generator with baseline prices, hardware entropy
+    /// `seed`, and dynamic `num_partitions` matching online CPU cores.
+    pub fn new(seed: u64, num_partitions: usize) -> Self {
         let mut prices = [0u64; 16];
-        for (i, (_, px, _)) in TICKER_UNIVERSE.iter().enumerate() {
+        for (i, (_, px)) in TICKER_UNIVERSE.iter().enumerate() {
             prices[i] = *px;
         }
         Self {
             rng: Rng64::new(seed),
             prices,
+            num_partitions: num_partitions.max(1),
         }
     }
 
-    /// Generates one realistic synthetic trade event at `now_ms`.
-    pub fn next_trade(&mut self, now_ms: u64) -> TradeEvent {
-        // Skew traffic slightly toward top-volume names (NVDA, TSLA, AAPL, AMZN).
-        let idx = if self.rng.next_bound(100) < 42 {
-            match self.rng.next_bound(4) {
-                0 => 0, // NVDA
-                1 => 9, // TSLA
-                2 => 1, // AAPL
-                _ => 4, // AMZN
-            }
-        } else {
-            self.rng.next_bound(TICKER_UNIVERSE.len() as u64) as usize
-        };
-
-        let (sym, base_px, part) = TICKER_UNIVERSE[idx];
+    /// Generates one synthetic trade targeted at `TICKER_UNIVERSE[idx]`,
+    /// routed to `idx % num_partitions`.
+    pub fn trade_for_universe_idx(&mut self, idx: usize, now_ms: u64) -> TradeEvent {
+        let idx = idx % TICKER_UNIVERSE.len();
+        let (sym, base_px) = TICKER_UNIVERSE[idx];
         // Random walk step in -35..=+35 cents, clamped around 80%..125% of base.
         let step = (self.rng.next_bound(71) as i64) - 35;
         let cur = self.prices[idx] as i64;
@@ -148,11 +156,27 @@ impl TradeGenerator {
 
         TradeEvent {
             ticker: String::from(sym),
-            partition: part,
+            partition: idx % self.num_partitions,
             price_cents: next_px,
             volume,
             ts_ms: now_ms,
         }
+    }
+
+    /// Generates one realistic synthetic trade event at `now_ms`.
+    pub fn next_trade(&mut self, now_ms: u64) -> TradeEvent {
+        // Skew traffic slightly toward top-volume names (NVDA, TSLA, AAPL, AMZN).
+        let idx = if self.rng.next_bound(100) < 42 {
+            match self.rng.next_bound(4) {
+                0 => 0, // NVDA
+                1 => 9, // TSLA
+                2 => 1, // AAPL
+                _ => 4, // AMZN
+            }
+        } else {
+            self.rng.next_bound(TICKER_UNIVERSE.len() as u64) as usize
+        };
+        self.trade_for_universe_idx(idx, now_ms)
     }
 }
 
@@ -207,7 +231,7 @@ impl TickerAgg {
 /// State owned exclusively by one `PartitionActor`.
 #[derive(Debug)]
 pub struct PartitionState {
-    /// Partition index (`0..NUM_PARTITIONS`).
+    /// Partition / shard index (`0..num_partitions`).
     pub partition: usize,
     /// Total trade records processed on this partition.
     pub records_consumed: u64,
@@ -371,10 +395,14 @@ pub struct CoordinatorState {
     pub stats_records_published: u64,
     /// Total WAL frames persisted to NVMe / virtio-blk.
     pub wal_frames_persisted: u64,
-    /// Minimum aligned watermark across all 4 partitions.
+    /// Minimum aligned watermark across all online partitions.
     pub aligned_watermark_ms: u64,
-    /// Latest per-partition status counters.
-    pub partition_stats: [(u64, u64); NUM_PARTITIONS],
+    /// Dynamic partition / online hardware core count.
+    pub num_partitions: usize,
+    /// Hardware APIC ID owning each partition (`len == num_partitions`).
+    pub partition_apic_ids: Vec<u32>,
+    /// Latest per-partition status counters (`(records_consumed, watermark_ms)`).
+    pub partition_stats: Vec<(u64, u64)>,
     /// Most recent Top-10 report.
     pub latest_report: Option<TopReport>,
     /// Recent slide summaries.
@@ -382,8 +410,9 @@ pub struct CoordinatorState {
 }
 
 impl CoordinatorState {
-    /// Creates an initialized coordinator state.
-    pub fn new(meta: RuntimeMetadata) -> Self {
+    /// Creates an initialized coordinator state for `num_partitions` dynamic shards.
+    pub fn new(meta: RuntimeMetadata, num_partitions: usize, partition_apic_ids: Vec<u32>) -> Self {
+        let num_partitions = num_partitions.max(1);
         Self {
             meta,
             trades_generated: 0,
@@ -392,19 +421,21 @@ impl CoordinatorState {
             stats_records_published: 0,
             wal_frames_persisted: 0,
             aligned_watermark_ms: 0,
-            partition_stats: [(0, 0); NUM_PARTITIONS],
+            num_partitions,
+            partition_apic_ids,
+            partition_stats: vec![(0, 0); num_partitions],
             latest_report: None,
             recent_history: Vec::new(),
         }
     }
 
-    /// Merges the 4 partition summaries into a fresh Top-10 report.
+    /// Merges all dynamic partition summaries into a fresh Top-10 report.
     pub fn publish_slide(&mut self, summaries: &[PartitionSummary], now_ms: u64) -> String {
         let mut min_wm = u64::MAX;
         let mut combined: BTreeMap<String, TickerAgg> = BTreeMap::new();
 
         for s in summaries {
-            if s.partition < NUM_PARTITIONS {
+            if s.partition < self.partition_stats.len() {
                 self.partition_stats[s.partition] = (s.records_consumed, s.watermark_ms);
             }
             if s.watermark_ms > 0 {
@@ -513,8 +544,8 @@ impl CoordinatorState {
             "{{\"config\":{{\"window_ms\":{},\"slide_ms\":{},\"partitions\":{},\"shards\":{},\"brokers\":[\"{}\"],\"trades_topic\":\"{}\",\"stats_topic\":\"{}\",\"top_topic\":\"{}\",\"generator_enabled\":true}},\"total_consumed\":{},\"trades_generated\":{},\"reports_published\":{},\"stats_records_published\":{},\"wal_frames_persisted\":{},\"aligned_watermark_ms\":{},\"partitions\":[",
             WINDOW_MS,
             SLIDE_MS,
-            NUM_PARTITIONS,
-            NUM_PARTITIONS,
+            self.num_partitions,
+            self.num_partitions,
             json_escape(&self.meta.net_desc),
             json_escape(&self.meta.storage_desc),
             json_escape(&self.meta.allocator_desc),
@@ -531,10 +562,11 @@ impl CoordinatorState {
             if p > 0 {
                 out.push(',');
             }
+            let apic = self.partition_apic_ids.get(p).copied().unwrap_or(p as u32);
             let _ = write!(
                 out,
-                "{{\"partition\":{},\"shard_id\":{},\"connected\":true,\"records_consumed\":{},\"last_offset\":{},\"watermark_ms\":{}}}",
-                p, p, recs, recs, wm
+                "{{\"partition\":{},\"shard_id\":{},\"apic_id\":{},\"connected\":true,\"records_consumed\":{},\"last_offset\":{},\"watermark_ms\":{}}}",
+                p, p, apic, recs, recs, wm
             );
         }
         out.push_str("],\"latest_report\":");
@@ -608,7 +640,7 @@ impl CoordinatorState {
 
 /// Parses a minimal `POST /api/trade` body such as
 /// `{"ticker":"NVDA","price_cents":14250,"qty":500}` without `serde`.
-pub fn parse_trade_json(body: &str, now_ms: u64) -> Option<TradeEvent> {
+pub fn parse_trade_json(body: &str, now_ms: u64, num_partitions: usize) -> Option<TradeEvent> {
     let ticker = extract_json_string(body, "ticker")?;
     if ticker.is_empty() || ticker.len() > 12 {
         return None;
@@ -619,15 +651,7 @@ pub fn parse_trade_json(body: &str, now_ms: u64) -> Option<TradeEvent> {
         return None;
     }
     let sym = ticker.to_ascii_uppercase();
-    let partition = TICKER_UNIVERSE
-        .iter()
-        .find(|(s, _, _)| *s == sym)
-        .map(|(_, _, p)| *p)
-        .unwrap_or_else(|| {
-            sym.bytes()
-                .fold(0usize, |acc, b| acc.wrapping_add(b as usize))
-                % NUM_PARTITIONS
-        });
+    let partition = partition_for_ticker(&sym, num_partitions);
     Some(TradeEvent {
         ticker: sym,
         partition,

@@ -8,10 +8,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SMP_CORES="${1:-4}"
 TARGET="x86_64-unknown-uefi"
 EFI_BIN="$ROOT_DIR/target/$TARGET/debug/glommio-metal-ticker.efi"
 
-echo "==> Building glommio-metal-ticker (features=qemu-exit) for $TARGET"
+echo "==> Building glommio-metal-ticker (features=qemu-exit, smp=$SMP_CORES) for $TARGET"
 (cd "$ROOT_DIR" && cargo build --target "$TARGET" --features qemu-exit)
 
 OVMF_BIOS=""
@@ -48,11 +49,11 @@ if [[ -r /dev/kvm && -w /dev/kvm ]]; then
 fi
 
 LOG_FILE="$WORK_DIR/serial.log"
-echo "==> Booting GPT UEFI image in QEMU (hostfwd=127.0.0.1:${HOST_PORT}->:8080)"
+echo "==> Booting GPT UEFI image in QEMU (smp=${SMP_CORES}, hostfwd=127.0.0.1:${HOST_PORT}->:8080)"
 qemu-system-x86_64 \
     -machine q35 \
     "${ACCEL_ARGS[@]}" \
-    -smp 4 \
+    -smp "$SMP_CORES" \
     -m 256M \
     -nodefaults \
     -nographic \
@@ -98,6 +99,7 @@ curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/app.js" | grep -q "connect
 HEALTH="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/health")"
 echo "    GET /health -> $HEALTH"
 grep -q "ok driver=virtio-net" <<<"$HEALTH"
+grep -q "cores=${SMP_CORES}" <<<"$HEALTH"
 grep -q "msix=true" <<<"$HEALTH"
 
 echo "==> Measuring 20 sequential HTTP /health RTTs (MSI-X interrupt wakeups, zero polling)..."
@@ -138,15 +140,20 @@ echo "    POST /api/trade -> $TRADE_RESP"
 grep -q '"accepted":true' <<<"$TRADE_RESP"
 
 STATUS_JSON="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/api/status")"
-python3 - "$STATUS_JSON" <<'PY'
+python3 - "$STATUS_JSON" "$SMP_CORES" <<'PY'
 import json, sys
 s = json.loads(sys.argv[1])
-assert s["config"]["partitions"] == 4
+expected_cores = int(sys.argv[2])
+assert s["config"]["partitions"] == expected_cores, (s["config"]["partitions"], expected_cores)
+assert s["config"]["shards"] == expected_cores, (s["config"]["shards"], expected_cores)
+assert len(s["partitions"]) == expected_cores
+for p in s["partitions"]:
+    assert p["records_consumed"] >= 1, f"core/shard {p['partition']} consumed 0 trades!"
 assert s["reports_published"] >= 1
 assert s["wal_frames_persisted"] >= 1
 assert len(s["latest_report"]["top"]) >= 1
 leader = s["latest_report"]["top"][0]
-print(f"    GET /api/status -> reports={s['reports_published']}, wal={s['wal_frames_persisted']}, leader={leader['ticker']} ({leader['volume']} sh)")
+print(f"    GET /api/status -> cores={expected_cores}, reports={s['reports_published']}, wal={s['wal_frames_persisted']}, leader={leader['ticker']} ({leader['volume']} sh)")
 PY
 
 echo "==> Checking live RFC 6455 WebSocket (/ws/live)..."
@@ -219,7 +226,12 @@ if [[ "$QEMU_RC" -ne 33 ]]; then
     exit 1
 fi
 grep -q "GLOMMIO_METAL_TICKER_SMOKE_PASS" "$LOG_FILE"
+grep -q "Hardened W\^X CR3 active" "$LOG_FILE"
+grep -q "cores=${SMP_CORES}, ap_shards=$((SMP_CORES - 1))" "$LOG_FILE"
 grep -q "msix_irqs=[1-9]" "$LOG_FILE"
+if [[ "$SMP_CORES" -gt 1 ]]; then
+    grep -q "ipi_irqs=[1-9]" "$LOG_FILE"
+fi
 grep -q "tx_drops=0" "$LOG_FILE"
 grep -qa "slide=1:" "$NVME_IMG"
 echo "==> Host verified persisted journal-core WAL slides inside nvme-wal.img!"
