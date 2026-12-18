@@ -17,9 +17,9 @@ qemu-exit = []
 [dependencies]
 actor-core = { version = "0.2.2", default-features = false }
 bytes = { version = "1", default-features = false }
-glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "979086b", features = ["metal-net", "tls"] }
+glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "e3b710a", features = ["metal-net", "tls"] }
 glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "c1ded1a", default-features = false, features = ["alloc"] }
-glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "305204f" }
+glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "9c7048f" }
 glommio-metal-shardheap = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "c1ded1a" }
 journal-core = { version = "0.1.1", default-features = false }
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "socket-udp", "socket-dhcpv4"] }

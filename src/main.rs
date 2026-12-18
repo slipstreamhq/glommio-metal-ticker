@@ -24,17 +24,19 @@ mod ticker;
 
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
+    cell::UnsafeCell,
     fmt::Write as _,
     panic::PanicInfo,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
 use actor_core::{Actor, ActorContext, ExitReason, LocalReplyTo};
 use glommio_metal_drivers::{
-    ConnTimeoutConfig, EcamRegion, IoTopologyPolicy, IpChange, MetalBlockDevice, MetalDevices,
-    MetalNetStack, MetalTimeProvider, NetStackConfig, ProbeConfig, build_tls13_server_config,
-    collect_pci_mmio_ranges, generate_self_signed_ed25519, seed_metal_rng,
+    ConnTimeoutConfig, CrashDumpRecord, EcamRegion, IoTopologyPolicy, IpChange, MetalBlockDevice,
+    MetalDevices, MetalNetStack, MetalTimeProvider, NetStackConfig, NvmeCrashSink, ProbeConfig,
+    build_tls13_server_config, collect_pci_mmio_ranges, generate_self_signed_ed25519,
+    read_crash_sector, seed_metal_rng,
 };
 use glommio_metal_hal::{
     DirectMapFrameProvider,
@@ -45,10 +47,11 @@ use glommio_metal_hal::{
     uefi_abi::{Handle, Status, SystemTable},
 };
 use glommio_metal_runtime::{
-    MetalOneshotSender, MetalReceiver, MetalTakeCell,
+    CrashEvent, MetalOneshotSender, MetalReceiver, MetalTakeCell,
     arch::x86_64_irq::ipi_irq_count,
     boot::{MetalBootConfig, MetalEarlyBoot, MetalHeapHooks, ShardContext},
-    device_irq_vector, metal_oneshot, metal_unbounded_channel, now, spawn_local_actor, yield_now,
+    device_irq_vector, metal_oneshot, metal_unbounded_channel, now, set_crash_hook,
+    spawn_local_actor, yield_now,
 };
 use glommio_metal_shardheap::{
     install as install_shardheap, install_clock as install_shardheap_clock, shardheap::ShardAlloc,
@@ -75,6 +78,98 @@ const BASE_EPOCH_MS: u64 = 1_766_000_000_000;
 
 /// Maximum 4 KiB pages scanned during cold-boot `journal-core` WAL recovery (1 MiB).
 const WAL_RECOVERY_MAX_PAGES: u64 = 256;
+
+/// Hardware watchdog heartbeat timeout in seconds (`i6300esb`).
+const WATCHDOG_HEARTBEAT_SECS: u32 = 10;
+
+/// Dedicated lock-free static slot holding the secondary NVMe crash-dump queue.
+/// Written once on BSP before APs run and read at most once inside the
+/// re-entrancy-guarded [`metal_crash_hook`].
+struct CrashSinkSlot(UnsafeCell<Option<NvmeCrashSink>>);
+
+// SAFETY: Populated once during single-threaded BSP init before `CRASH_SINK_READY`
+// is published, and consumed at most once inside `glommio_metal_runtime::invoke_crash_hook`
+// which enforces single-core exclusivity via an atomic `CRASH_IN_PROGRESS` guard.
+unsafe impl Sync for CrashSinkSlot {}
+
+static CRASH_SINK: CrashSinkSlot = CrashSinkSlot(UnsafeCell::new(None));
+static CRASH_SINK_READY: AtomicBool = AtomicBool::new(false);
+static LAST_UPTIME_MS: AtomicU64 = AtomicU64::new(0);
+
+fn metal_crash_hook(ev: &CrashEvent<'_>) {
+    if !CRASH_SINK_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let uptime_ms = LAST_UPTIME_MS.load(Ordering::Relaxed);
+    let rec = CrashDumpRecord::from_runtime_event(ev, uptime_ms);
+    // SAFETY: `invoke_crash_hook` guarantees single-entry execution and `CRASH_SINK_READY`
+    // guarantees BSP finished writing `CRASH_SINK`.
+    let maybe_sink = unsafe { &mut *CRASH_SINK.0.get() };
+    if let Some(sink) = maybe_sink.as_mut() {
+        let page = sink.crash_page_index();
+        let ok = sink.write_crash_record(&rec);
+        let mut s = Serial16550::new(COM1_PORT);
+        let _ = writeln!(
+            s,
+            "[metal-ticker] crash dump persisted to NVMe page {page}: ok={ok}"
+        );
+    }
+}
+
+#[cfg(feature = "qemu-exit")]
+fn qemu_exception_exit(code: u32) -> ! {
+    // SAFETY: CPL 0 QEMU execution with `isa-debug-exit`.
+    unsafe { glommio_metal_runtime::boot::qemu_exit(code) }
+}
+
+/// Read-only `.rdata` canary used exclusively by `GET /debug/wx-fault` under
+/// feature `qemu-exit` to prove hardware `CR0.WP` + W^X `#PF` enforcement.
+#[cfg(feature = "qemu-exit")]
+static RODATA_CANARY: [u8; 64] = [0x5A; 64];
+
+#[cfg(feature = "qemu-exit")]
+fn trigger_wx_rodata_fault() -> ! {
+    let addr = core::hint::black_box(RODATA_CANARY.as_ptr() as usize);
+    // SAFETY: Intentional test-only write to a read-only `.rdata` page under
+    // `qemu-exit` to verify hardware `#PF` (`PRESENT WRITE KERNEL`) handling
+    // and persistent NVMe crash-dump recovery.
+    unsafe {
+        core::arch::asm!("mov byte ptr [{}], 0", in(reg) addr, options(nostack));
+    }
+    panic!("expected W^X #PF on .rdata write did not trap");
+}
+
+fn format_last_crash_json(rec: Option<&CrashDumpRecord>) -> String {
+    match rec {
+        None => String::from("{\"recovered\":false}\n"),
+        Some(r) => {
+            let mut esc = String::with_capacity(r.message().len() + 16);
+            for ch in r.message().chars() {
+                match ch {
+                    '"' => esc.push_str("\\\""),
+                    '\\' => esc.push_str("\\\\"),
+                    '\n' => esc.push_str("\\n"),
+                    '\r' => {}
+                    c if (c as u32) < 0x20 => {}
+                    c => esc.push(c),
+                }
+            }
+            format!(
+                "{{\"recovered\":true,\"kind\":\"{}\",\"vector\":{},\"error_code\":{},\"apic_id\":{},\"rip\":\"{:#018x}\",\"rsp\":\"{:#018x}\",\"cr2\":\"{:#018x}\",\"cr3\":\"{:#018x}\",\"uptime_ms\":{},\"message\":\"{}\"}}\n",
+                r.kind.as_str(),
+                r.vector,
+                r.error_code,
+                r.apic_id,
+                r.rip,
+                r.rsp,
+                r.cr2,
+                r.cr3,
+                r.uptime_ms,
+                esc,
+            )
+        }
+    }
+}
 
 fn tls_now_unix_secs() -> u64 {
     (BASE_EPOCH_MS / 1000).saturating_add(now().as_nanos() / 1_000_000_000)
@@ -141,9 +236,19 @@ struct WalRecoverySummary {
 struct WalStore {
     disk: Option<MetalBlockDevice>,
     next_page: u64,
+    last_write_us: u64,
+    max_write_us: u64,
 }
 
 impl WalStore {
+    /// Reserves the final 4 KiB block page (`page_count - 1`) for the persistent
+    /// crash-dump sector whenever the volume has at least 2 pages.
+    #[inline]
+    fn wal_page_limit(dev: &MetalBlockDevice) -> u64 {
+        let total = dev.page_count();
+        if total >= 2 { total - 1 } else { total }
+    }
+
     fn open_and_recover(mut disk: Option<MetalBlockDevice>) -> (Self, WalRecoverySummary) {
         let mut recovered: Vec<(u64, u64, SlideHistoryEntry)> = Vec::new();
         let mut highest_seq = 0u64;
@@ -151,7 +256,7 @@ impl WalStore {
         let mut total_pages = 0u64;
 
         if let Some(dev) = &mut disk {
-            total_pages = dev.page_count();
+            total_pages = Self::wal_page_limit(dev);
             let scan_pages = total_pages.min(WAL_RECOVERY_MAX_PAGES);
             let mut page_buf = [0u8; 4096];
             let mut wrapped = false;
@@ -210,7 +315,15 @@ impl WalStore {
             next_page,
             history,
         };
-        (Self { disk, next_page }, summary)
+        (
+            Self {
+                disk,
+                next_page,
+                last_write_us: 0,
+                max_write_us: 0,
+            },
+            summary,
+        )
     }
 
     fn label(&self) -> String {
@@ -224,7 +337,7 @@ impl WalStore {
         let Some(dev) = &mut self.disk else {
             return false;
         };
-        let total_pages = dev.page_count();
+        let total_pages = Self::wal_page_limit(dev);
         if total_pages == 0 {
             return false;
         }
@@ -245,7 +358,11 @@ impl WalStore {
         if self.next_page >= total_pages {
             self.next_page = 0;
         }
+        let t0_ns = now().as_nanos();
         if dev.write_page_and_flush(self.next_page, &frame).is_ok() {
+            let dt_us = now().as_nanos().saturating_sub(t0_ns) / 1_000;
+            self.last_write_us = dt_us;
+            self.max_write_us = self.max_write_us.max(dt_us);
             self.next_page = (self.next_page + 1) % total_pages;
             true
         } else {
@@ -412,10 +529,13 @@ pub unsafe extern "efiapi" fn efi_main(
     // 4. Policy-driven PCIe auto-probe (`IoTopologyPolicy::Auto`):
     //    automatically selects `mq-per-core` (multi-queue RSS + per-core MSI-X),
     //    `sq-dedicated-io` (>= 8 cores with a 1-queue NIC, isolating IRQs on Core 0),
-    //    or `sq-shared-bsp` (1..7 cores with a 1-queue NIC), plus VirtIO-RNG and
-    //    pipelined PCIe NVMe / VirtIO-Blk WAL storage.
-    let probe_cfg = ProbeConfig::default().with_initial_seed(kernel.boot_tsc());
-    let devices = kernel.with_frame_provider(|pages| {
+    //    or `sq-shared-bsp` (1..7 cores with a 1-queue NIC), plus VirtIO-RNG,
+    //    pipelined PCIe NVMe / VirtIO-Blk WAL + dedicated NVMe crash sink, and
+    //    optional Intel `i6300esb` hardware watchdog.
+    let probe_cfg = ProbeConfig::default()
+        .with_initial_seed(kernel.boot_tsc())
+        .with_watchdog_heartbeat_secs(WATCHDOG_HEARTBEAT_SECS);
+    let mut devices = kernel.with_frame_provider(|pages| {
         // SAFETY: All PCIe BARs mapped UC MMIO by `harden_and_boot_smp`; IDT active for `0x40..=0x7F`.
         unsafe {
             MetalDevices::probe_with_policy(
@@ -430,6 +550,30 @@ pub unsafe extern "efiapi" fn efi_main(
             )
         }
     });
+
+    // Install zero-alloc NVMe crash-dump sink before launching APs so any panic or
+    // CPU exception (#PF/#GP/#UD/#DF) persists a CRC32C record across reboot.
+    let crash_sink_page = devices.crash_sink.as_ref().map(|s| s.crash_page_index());
+    if let Some(sink) = devices.crash_sink.take() {
+        // SAFETY: Single-threaded BSP setup before `CRASH_SINK_READY` is set.
+        unsafe {
+            *CRASH_SINK.0.get() = Some(sink);
+        }
+        CRASH_SINK_READY.store(true, Ordering::Release);
+    }
+    set_crash_hook(metal_crash_hook);
+    #[cfg(feature = "qemu-exit")]
+    glommio_metal_runtime::set_exception_exit_hook(qemu_exception_exit);
+
+    let mut watchdog = devices.watchdog.take();
+    if let Some(ref mut wdt) = watchdog {
+        wdt.pet();
+        let _ = writeln!(
+            serial,
+            "[metal-ticker] Watchdog=i6300esb armed (heartbeat={}s)",
+            wdt.heartbeat_secs()
+        );
+    }
 
     let topology = devices.topology;
     let io_mode = topology.label();
@@ -453,7 +597,7 @@ pub unsafe extern "efiapi" fn efi_main(
     );
     let _ = writeln!(
         serial,
-        "[metal-ticker] I/O topology: mode={io_mode}, net_q={net_queues}, nvme_q={}, io_core={}, compute_shards={compute_shards} (dedicated_io={dedicated_io_core})",
+        "[metal-ticker] I/O topology: mode={io_mode}, net_q={net_queues}, nvme_q={}, io_core={}, compute_shards={compute_shards} (dedicated_io={dedicated_io_core}), crash_page={crash_sink_page:?}",
         topology.nvme_queue_count, topology.io_core_index
     );
 
@@ -479,8 +623,27 @@ pub unsafe extern "efiapi" fn efi_main(
         "[metal-ticker] TLS 1.3 ready on :{TLS_LISTEN_PORT} (pure-Rust Ed25519 + X25519 + ChaCha20/AES-GCM)"
     );
 
+    // Check reserved crash-dump sector (final 4 KiB block page) before WAL recovery.
+    let mut block_dev = devices.block;
+    let recovered_crash = block_dev.as_mut().and_then(read_crash_sector);
+    let crash_recovered_flag: u64 = u64::from(recovered_crash.is_some());
+    if let Some(ref rec) = recovered_crash {
+        let _ = writeln!(
+            serial,
+            "[metal-ticker] RECOVERED PRIOR CRASH: kind={} vec={} err={:#x} apic={} rip={:#018x} cr2={:#018x} msg=\"{}\"",
+            rec.kind.as_str(),
+            rec.vector,
+            rec.error_code,
+            rec.apic_id,
+            rec.rip,
+            rec.cr2,
+            rec.message()
+        );
+    }
+    let last_crash_json = format_last_crash_json(recovered_crash.as_ref());
+
     // Open WAL block device and recover any CRC32C-verified slides from prior boots!
-    let (mut wal, recovery) = WalStore::open_and_recover(devices.block);
+    let (mut wal, recovery) = WalStore::open_and_recover(block_dev);
     let wal_label = wal.label();
     let _ = writeln!(
         serial,
@@ -548,272 +711,415 @@ pub unsafe extern "efiapi" fn efi_main(
         ap_shard_ptrs,
     });
 
-    let (final_reports, final_tx_drops, final_msix_irqs, final_tls_reqs, final_timeouts) = kernel
-        .run_bsp_and_aps(
-            Arc::clone(&shared),
-            ap_shard_main,
-            move |_ctx, _shared| async move {
-                let part0 = (!dedicated_io_core).then(|| {
-                    spawn_local_actor(0, 1024, || PartitionActor {
-                        state: PartitionState::new(0),
-                    })
-                });
+    let free_ram_bytes = kernel.free_bytes();
+    let (
+        final_reports,
+        final_tx_drops,
+        final_msix_irqs,
+        final_tls_reqs,
+        final_timeouts,
+        final_wdt_pets,
+    ) = kernel.run_bsp_and_aps(
+        Arc::clone(&shared),
+        ap_shard_main,
+        move |_ctx, _shared| async move {
+            let part0 = (!dedicated_io_core).then(|| {
+                spawn_local_actor(0, 1024, || PartitionActor {
+                    state: PartitionState::new(0),
+                })
+            });
 
-                let dispatch_trade = |trade: TradeEvent| {
-                    let p = trade.partition % compute_shards;
-                    if let Some((ref part0_ref, _)) = part0 {
-                        if p == 0 {
-                            let _ = part0_ref.try_tell(PartitionMsg::Trade(trade));
-                        } else {
-                            let _ = ap_txs[p - 1].try_send(ShardCmd::Trade(trade));
-                        }
+            let dispatch_trade = |trade: TradeEvent| {
+                let p = trade.partition % compute_shards;
+                if let Some((ref part0_ref, _)) = part0 {
+                    if p == 0 {
+                        let _ = part0_ref.try_tell(PartitionMsg::Trade(trade));
                     } else {
-                        let _ = ap_txs[p].try_send(ShardCmd::Trade(trade));
+                        let _ = ap_txs[p - 1].try_send(ShardCmd::Trade(trade));
                     }
-                };
-
-                let mut generator = TradeGenerator::new(rng_seed, compute_shards);
-                let mut coord = CoordinatorState::new(meta, compute_shards, compute_apic_ids);
-                if recovery.frames_recovered > 0 {
-                    coord.restore_from_wal(
-                        recovery.frames_recovered,
-                        recovery.last_seq,
-                        recovery.history,
-                    );
+                } else {
+                    let _ = ap_txs[p].try_send(ShardCmd::Trade(trade));
                 }
+            };
 
-                let nic_driver = net.driver_name();
-                let mac = net.mac_address();
-                let msix_on = net.msix_enabled();
-                let tls_on = server.tls_enabled();
-                let mut last_trade_ms = 0u64;
-                let mut last_slide_ms = 0u64;
-                let mut banner_printed = false;
+            let mut generator = TradeGenerator::new(rng_seed, compute_shards);
+            let mut coord = CoordinatorState::new(meta, compute_shards, compute_apic_ids);
+            if recovery.frames_recovered > 0 {
+                coord.restore_from_wal(
+                    recovery.frames_recovered,
+                    recovery.last_seq,
+                    recovery.history,
+                );
+            }
 
-                // Pre-warm every universe symbol and every compute shard on boot.
-                let seed_rounds = TICKER_UNIVERSE.len().max(compute_shards);
-                for i in 0..seed_rounds {
-                    let mut t = generator.trade_for_universe_idx(i, BASE_EPOCH_MS);
-                    t.partition = i % compute_shards;
-                    coord.trades_generated += 1;
-                    dispatch_trade(t);
-                }
-                for _ in 0..48 {
-                    let t = generator.next_trade(BASE_EPOCH_MS);
-                    coord.trades_generated += 1;
-                    dispatch_trade(t);
-                }
-                yield_now().await;
+            let nic_driver = net.driver_name();
+            let mac = net.mac_address();
+            let msix_on = net.msix_enabled();
+            let tls_on = server.tls_enabled();
+            let mut last_trade_ms = 0u64;
+            let mut last_slide_ms = 0u64;
+            let mut last_wdt_ms = 0u64;
+            let mut banner_printed = false;
 
-                // Parallel fan-out / fan-in initial snapshot across all compute shards.
-                let mut init_rxs = Vec::with_capacity(ap_txs.len());
-                for tx in &ap_txs {
-                    let (rtx, rrx) = metal_oneshot();
-                    let _ = tx.try_send(ShardCmd::Snapshot(rtx));
-                    init_rxs.push(rrx);
+            // Pre-warm every universe symbol and every compute shard on boot.
+            let seed_rounds = TICKER_UNIVERSE.len().max(compute_shards);
+            for i in 0..seed_rounds {
+                let mut t = generator.trade_for_universe_idx(i, BASE_EPOCH_MS);
+                t.partition = i % compute_shards;
+                coord.trades_generated += 1;
+                dispatch_trade(t);
+            }
+            for _ in 0..48 {
+                let t = generator.next_trade(BASE_EPOCH_MS);
+                coord.trades_generated += 1;
+                dispatch_trade(t);
+            }
+            yield_now().await;
+
+            // Parallel fan-out / fan-in initial snapshot across all compute shards.
+            let mut init_rxs = Vec::with_capacity(ap_txs.len());
+            for tx in &ap_txs {
+                let (rtx, rrx) = metal_oneshot();
+                let _ = tx.try_send(ShardCmd::Snapshot(rtx));
+                init_rxs.push(rrx);
+            }
+            let mut init_summaries = Vec::with_capacity(compute_shards);
+            if let Some((ref part0_ref, _)) = part0
+                && let Ok(s0) = part0_ref.ask(PartitionMsg::Snapshot).await
+            {
+                init_summaries.push(s0);
+            }
+            for rrx in init_rxs {
+                if let Ok(summary) = rrx.await {
+                    init_summaries.push(summary);
                 }
-                let mut init_summaries = Vec::with_capacity(compute_shards);
-                if let Some((ref part0_ref, _)) = part0
-                    && let Ok(s0) = part0_ref.ask(PartitionMsg::Snapshot).await
+            }
+
+            let wal_msg = coord.publish_slide(&init_summaries, BASE_EPOCH_MS);
+            if wal.append(coord.reports_published, BASE_EPOCH_MS, wal_msg.as_bytes()) {
+                coord.wal_frames_persisted += 1;
+            }
+            let mut latest_snap_json = coord.to_snapshot_json();
+            let mut latest_ws_json = coord.to_ws_event_json();
+            let mut shutdown_at_ms: Option<u64> = None;
+            #[cfg(feature = "qemu-exit")]
+            let mut wx_fault_at_ms: Option<u64> = None;
+
+            let format_health = |ip: &str,
+                                 coord: &CoordinatorState,
+                                 server: &HttpWsServer,
+                                 net: &MetalNetStack<'_>,
+                                 wdt_pets: u64|
+             -> String {
+                format!(
+                    "ok driver={nic_driver} io_mode={io_mode} net_q={net_queues} cores={online_cores} compute_shards={compute_shards} ip={ip} port={LISTEN_PORT} tls_port={TLS_LISTEN_PORT} tls={tls_on} tls_reqs={} timeouts={} reports={} wal={} wal_recovered={} crash_recovered={crash_recovered_flag} wdt_pets={wdt_pets} ws={} msix={msix_on} msix_irqs={} ipi_irqs={}\n",
+                    server.tls_requests_served(),
+                    server.timed_out_connections(),
+                    coord.reports_published,
+                    coord.wal_frames_persisted,
+                    coord.wal_frames_recovered,
+                    server.ws_client_count(),
+                    net.irq_count(),
+                    ipi_irq_count()
+                )
+            };
+
+            let format_metrics = |uptime_ms: u64,
+                                  coord: &CoordinatorState,
+                                  server: &HttpWsServer,
+                                  net: &MetalNetStack<'_>,
+                                  wal: &WalStore,
+                                  wdt_pets: u64|
+             -> String {
+                format!(
+                    "# HELP metal_uptime_seconds Unikernel uptime in seconds.\n\
+                     # TYPE metal_uptime_seconds gauge\n\
+                     metal_uptime_seconds {}.{:03}\n\
+                     # HELP metal_cores_online Online SMP CPU cores.\n\
+                     # TYPE metal_cores_online gauge\n\
+                     metal_cores_online {online_cores}\n\
+                     # HELP metal_compute_shards Active compute partition shards.\n\
+                     # TYPE metal_compute_shards gauge\n\
+                     metal_compute_shards {compute_shards}\n\
+                     # HELP metal_net_queues Active hardware NIC RX/TX queue pairs.\n\
+                     # TYPE metal_net_queues gauge\n\
+                     metal_net_queues {net_queues}\n\
+                     # HELP metal_phys_ram_bytes Free physical RAM discovered at boot.\n\
+                     # TYPE metal_phys_ram_bytes gauge\n\
+                     metal_phys_ram_bytes {free_ram_bytes}\n\
+                     # HELP metal_net_msix_irqs_total Total NIC PCIe MSI-X interrupts serviced.\n\
+                     # TYPE metal_net_msix_irqs_total counter\n\
+                     metal_net_msix_irqs_total {}\n\
+                     # HELP metal_ipi_irqs_total Total cross-core Dekker wake IPIs serviced.\n\
+                     # TYPE metal_ipi_irqs_total counter\n\
+                     metal_ipi_irqs_total {}\n\
+                     # HELP metal_net_tx_drops_total Total NIC TX frames dropped.\n\
+                     # TYPE metal_net_tx_drops_total counter\n\
+                     metal_net_tx_drops_total {}\n\
+                     # HELP metal_http_requests_total Total HTTP/HTTPS/WS requests served.\n\
+                     # TYPE metal_http_requests_total counter\n\
+                     metal_http_requests_total {}\n\
+                     # HELP metal_tls_requests_total Total TLS 1.3 HTTPS/WSS requests served.\n\
+                     # TYPE metal_tls_requests_total counter\n\
+                     metal_tls_requests_total {}\n\
+                     # HELP metal_conn_timeouts_total Total idle/Slowloris connections evicted.\n\
+                     # TYPE metal_conn_timeouts_total counter\n\
+                     metal_conn_timeouts_total {}\n\
+                     # HELP metal_ws_clients Active upgraded WebSocket clients.\n\
+                     # TYPE metal_ws_clients gauge\n\
+                     metal_ws_clients {}\n\
+                     # HELP metal_wal_frames_persisted_total Durable journal-core WAL frames written.\n\
+                     # TYPE metal_wal_frames_persisted_total counter\n\
+                     metal_wal_frames_persisted_total {}\n\
+                     # HELP metal_wal_frames_recovered_total WAL frames recovered on cold boot.\n\
+                     # TYPE metal_wal_frames_recovered_total gauge\n\
+                     metal_wal_frames_recovered_total {}\n\
+                     # HELP metal_wal_write_last_us Duration of most recent NVMe WAL write+flush in microseconds.\n\
+                     # TYPE metal_wal_write_last_us gauge\n\
+                     metal_wal_write_last_us {}\n\
+                     # HELP metal_wal_write_max_us Peak NVMe WAL write+flush duration in microseconds.\n\
+                     # TYPE metal_wal_write_max_us gauge\n\
+                     metal_wal_write_max_us {}\n\
+                     # HELP metal_watchdog_pets_total Total Intel i6300esb hardware watchdog heartbeats.\n\
+                     # TYPE metal_watchdog_pets_total counter\n\
+                     metal_watchdog_pets_total {wdt_pets}\n\
+                     # HELP metal_crash_recovered Whether a prior CRC32C crash dump was recovered on boot.\n\
+                     # TYPE metal_crash_recovered gauge\n\
+                     metal_crash_recovered {crash_recovered_flag}\n\
+                     # HELP metal_trades_total Total synthetic + externally injected trades processed.\n\
+                     # TYPE metal_trades_total counter\n\
+                     metal_trades_total {}\n\
+                     # HELP metal_reports_published_total Total Top-10 slide reports emitted.\n\
+                     # TYPE metal_reports_published_total counter\n\
+                     metal_reports_published_total {}\n",
+                    uptime_ms / 1000,
+                    uptime_ms % 1000,
+                    net.irq_count(),
+                    ipi_irq_count(),
+                    net.tx_drops(),
+                    server.total_requests_served(),
+                    server.tls_requests_served(),
+                    server.timed_out_connections(),
+                    server.ws_client_count(),
+                    coord.wal_frames_persisted,
+                    coord.wal_frames_recovered,
+                    wal.last_write_us,
+                    wal.max_write_us,
+                    coord.trades_generated + coord.trades_injected,
+                    coord.reports_published,
+                )
+            };
+
+            let wdt_pets_now = watchdog.as_ref().map_or(0, |w| w.pet_count());
+            let mut health_line = format_health("pending", &coord, &server, &net, wdt_pets_now);
+            let mut metrics_text = format_metrics(0, &coord, &server, &net, &wal, wdt_pets_now);
+
+            loop {
+                // 1. Advance `smoltcp` + DHCPv4 + optional static fallback.
+                let polled = net.poll();
+                let uptime_ms = polled.uptime_ms;
+                LAST_UPTIME_MS.store(uptime_ms, Ordering::Relaxed);
+                let wall_ms = BASE_EPOCH_MS.saturating_add(uptime_ms);
+
+                // Pet hardware watchdog every <= 1 second (well within 10s reset window).
+                if let Some(ref mut wdt) = watchdog
+                    && uptime_ms.saturating_sub(last_wdt_ms) >= 500
                 {
-                    init_summaries.push(s0);
+                    last_wdt_ms = uptime_ms;
+                    wdt.pet();
                 }
-                for rrx in init_rxs {
-                    if let Ok(summary) = rrx.await {
-                        init_summaries.push(summary);
+
+                if let Some(change) = polled.ip_change {
+                    let wdt_pets = watchdog.as_ref().map_or(0, |w| w.pet_count());
+                    match change {
+                        IpChange::DhcpConfigured { cidr, router } => {
+                            coord.meta.net_desc = format!(
+                                "{nic_driver} ({}, {io_mode}, {net_queues}q, {msix_label}, TLS 1.3 :{TLS_LISTEN_PORT}, zero-copy / mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
+                                cidr.address(),
+                                mac[0],
+                                mac[1],
+                                mac[2],
+                                mac[3],
+                                mac[4],
+                                mac[5]
+                            );
+                            let ip_s = format!("{}", cidr.address());
+                            health_line = format_health(&ip_s, &coord, &server, &net, wdt_pets);
+                            metrics_text =
+                                format_metrics(uptime_ms, &coord, &server, &net, &wal, wdt_pets);
+                            if !banner_printed {
+                                banner_printed = true;
+                                let mut s = Serial16550::new(COM1_PORT);
+                                let _ = writeln!(
+                                    s,
+                                    "[metal-ticker] DHCPv4 lease acquired: {cidr} (gw={router:?})"
+                                );
+                                let _ = writeln!(
+                                    s,
+                                    "[metal-ticker] READY http://{ip_s}:{LISTEN_PORT}/ https://{ip_s}:{TLS_LISTEN_PORT}/ (cores={online_cores}, compute_shards={compute_shards}, io_mode={io_mode}, net_q={net_queues}, driver={nic_driver}, msix={msix_on}, tls={tls_on}, wal={})",
+                                    wal.label()
+                                );
+                            }
+                        }
+                        IpChange::StaticFallback { cidr, .. } => {
+                            let ip_s = format!("{}", cidr.address());
+                            coord.meta.net_desc = format!(
+                                "{nic_driver} ({ip_s} static fallback, {io_mode}, {net_queues}q, TLS 1.3 :{TLS_LISTEN_PORT})"
+                            );
+                            health_line = format_health(&ip_s, &coord, &server, &net, wdt_pets);
+                            metrics_text =
+                                format_metrics(uptime_ms, &coord, &server, &net, &wal, wdt_pets);
+                            if !banner_printed {
+                                banner_printed = true;
+                                let mut s = Serial16550::new(COM1_PORT);
+                                let _ = writeln!(
+                                    s,
+                                    "[metal-ticker] READY http://{ip_s}:{LISTEN_PORT}/ https://{ip_s}:{TLS_LISTEN_PORT}/ (cores={online_cores}, compute_shards={compute_shards}, io_mode={io_mode}, net_q={net_queues}, driver={nic_driver}, msix={msix_on}, tls={tls_on}, fallback)"
+                                );
+                            }
+                        }
+                        IpChange::DhcpDeconfigured => {}
                     }
                 }
 
-                let wal_msg = coord.publish_slide(&init_summaries, BASE_EPOCH_MS);
-                if wal.append(coord.reports_published, BASE_EPOCH_MS, wal_msg.as_bytes()) {
-                    coord.wal_frames_persisted += 1;
+                // 2. Refresh dynamic health/metrics telemetry and poll HTTP/HTTPS/WS.
+                let ip_str = net
+                    .leased_ip()
+                    .map(|c| format!("{}", c.address()))
+                    .unwrap_or_else(|| String::from("pending"));
+                let prev_timeouts = server.timed_out_connections();
+                let prev_tls_reqs = server.tls_requests_served();
+                let prev_total_reqs = server.total_requests_served();
+                let fx = server.poll(
+                    net.sockets_mut(),
+                    wall_ms,
+                    compute_shards,
+                    &latest_snap_json,
+                    &latest_ws_json,
+                    &health_line,
+                    &metrics_text,
+                    &last_crash_json,
+                );
+                if server.timed_out_connections() != prev_timeouts
+                    || server.tls_requests_served() != prev_tls_reqs
+                    || server.total_requests_served() != prev_total_reqs
+                {
+                    let wdt_pets = watchdog.as_ref().map_or(0, |w| w.pet_count());
+                    health_line = format_health(&ip_str, &coord, &server, &net, wdt_pets);
+                    metrics_text =
+                        format_metrics(uptime_ms, &coord, &server, &net, &wal, wdt_pets);
                 }
-                let mut latest_snap_json = coord.to_snapshot_json();
-                let mut latest_ws_json = coord.to_ws_event_json();
-                let mut shutdown_at_ms: Option<u64> = None;
+                let had_injected_trades = !fx.injected_trades.is_empty();
+                for trade in fx.injected_trades {
+                    coord.trades_injected += 1;
+                    dispatch_trade(trade);
+                }
+                if fx.shutdown_requested && shutdown_at_ms.is_none() {
+                    shutdown_at_ms = Some(uptime_ms);
+                }
+                #[cfg(feature = "qemu-exit")]
+                if fx.wx_fault_requested && wx_fault_at_ms.is_none() {
+                    wx_fault_at_ms = Some(uptime_ms);
+                }
 
-                let format_health = |ip: &str,
-                                     coord: &CoordinatorState,
-                                     server: &HttpWsServer,
-                                     net: &MetalNetStack<'_>|
-                 -> String {
-                    format!(
-                        "ok driver={nic_driver} io_mode={io_mode} net_q={net_queues} cores={online_cores} compute_shards={compute_shards} ip={ip} port={LISTEN_PORT} tls_port={TLS_LISTEN_PORT} tls={tls_on} tls_reqs={} timeouts={} reports={} wal={} wal_recovered={} ws={} msix={msix_on} msix_irqs={} ipi_irqs={}\n",
+                // 3. Emit synthetic trades every 100 ms across all compute shards.
+                if uptime_ms.saturating_sub(last_trade_ms) >= 100 {
+                    last_trade_ms = uptime_ms;
+                    for _ in 0..8 {
+                        let t = generator.next_trade(wall_ms);
+                        coord.trades_generated += 1;
+                        dispatch_trade(t);
+                    }
+                }
+
+                // 4. Every 1s: parallel cross-core snapshot + pipelined WAL + WS/WSS broadcast.
+                if uptime_ms.saturating_sub(last_slide_ms) >= SLIDE_MS {
+                    last_slide_ms = uptime_ms;
+                    let mut rxs = Vec::with_capacity(ap_txs.len());
+                    for tx in &ap_txs {
+                        let (rtx, rrx) = metal_oneshot();
+                        let _ = tx.try_send(ShardCmd::Snapshot(rtx));
+                        rxs.push(rrx);
+                    }
+                    let mut summaries = Vec::with_capacity(compute_shards);
+                    if let Some((ref part0_ref, _)) = part0
+                        && let Ok(s0) = part0_ref.ask(PartitionMsg::Snapshot).await
+                    {
+                        summaries.push(s0);
+                    }
+                    for rrx in rxs {
+                        if let Ok(summary) = rrx.await {
+                            summaries.push(summary);
+                        }
+                    }
+
+                    let wal_summary = coord.publish_slide(&summaries, wall_ms);
+                    if wal.append(coord.reports_published, wall_ms, wal_summary.as_bytes()) {
+                        coord.wal_frames_persisted += 1;
+                    }
+                    latest_snap_json = coord.to_snapshot_json();
+                    latest_ws_json = coord.to_ws_event_json();
+                    let wdt_pets = watchdog.as_ref().map_or(0, |w| w.pet_count());
+                    health_line = format_health(&ip_str, &coord, &server, &net, wdt_pets);
+                    metrics_text =
+                        format_metrics(uptime_ms, &coord, &server, &net, &wal, wdt_pets);
+                    server.broadcast_ws_text(&latest_ws_json);
+                }
+
+                // 5. Flush outbound replies immediately, handle clean shutdown/fault test, or park on MSI-X.
+                let (flush_ms, flush_changed) = net.flush();
+                #[cfg(feature = "qemu-exit")]
+                if let Some(fault_ms) = wx_fault_at_ms
+                    && flush_ms.saturating_sub(fault_ms) >= 30
+                {
+                    trigger_wx_rodata_fault();
+                }
+                if let Some(shut_ms) = shutdown_at_ms
+                    && flush_ms.saturating_sub(shut_ms) >= 40
+                {
+                    let wdt_pets = watchdog.as_ref().map_or(0, |w| w.pet_count());
+                    if let Some(ref mut wdt) = watchdog {
+                        wdt.disable(&ecam);
+                    }
+                    for tx in &ap_txs {
+                        let _ = tx.try_send(ShardCmd::Stop);
+                    }
+                    drop(ap_txs);
+                    if let Some((part0_ref, part0_task)) = part0 {
+                        let _ = part0_ref.tell(PartitionMsg::Stop).await;
+                        let exit = part0_task.await;
+                        debug_assert_eq!(exit, ExitReason::Normal);
+                    }
+                    break (
+                        coord.reports_published,
+                        net.tx_drops(),
+                        net.irq_count(),
                         server.tls_requests_served(),
                         server.timed_out_connections(),
-                        coord.reports_published,
-                        coord.wal_frames_persisted,
-                        coord.wal_frames_recovered,
-                        server.ws_client_count(),
-                        net.irq_count(),
-                        ipi_irq_count()
-                    )
-                };
-                let mut health_line = format_health("pending", &coord, &server, &net);
-
-                loop {
-                    // 1. Advance `smoltcp` + DHCPv4 + optional static fallback.
-                    let polled = net.poll();
-                    let uptime_ms = polled.uptime_ms;
-                    let wall_ms = BASE_EPOCH_MS.saturating_add(uptime_ms);
-
-                    if let Some(change) = polled.ip_change {
-                        match change {
-                            IpChange::DhcpConfigured { cidr, router } => {
-                                coord.meta.net_desc = format!(
-                                    "{nic_driver} ({}, {io_mode}, {net_queues}q, {msix_label}, TLS 1.3 :{TLS_LISTEN_PORT}, zero-copy / mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
-                                    cidr.address(),
-                                    mac[0],
-                                    mac[1],
-                                    mac[2],
-                                    mac[3],
-                                    mac[4],
-                                    mac[5]
-                                );
-                                let ip_s = format!("{}", cidr.address());
-                                health_line = format_health(&ip_s, &coord, &server, &net);
-                                if !banner_printed {
-                                    banner_printed = true;
-                                    let mut s = Serial16550::new(COM1_PORT);
-                                    let _ = writeln!(
-                                        s,
-                                        "[metal-ticker] DHCPv4 lease acquired: {cidr} (gw={router:?})"
-                                    );
-                                    let _ = writeln!(
-                                        s,
-                                        "[metal-ticker] READY http://{ip_s}:{LISTEN_PORT}/ https://{ip_s}:{TLS_LISTEN_PORT}/ (cores={online_cores}, compute_shards={compute_shards}, io_mode={io_mode}, net_q={net_queues}, driver={nic_driver}, msix={msix_on}, tls={tls_on}, wal={})",
-                                        wal.label()
-                                    );
-                                }
-                            }
-                            IpChange::StaticFallback { cidr, .. } => {
-                                let ip_s = format!("{}", cidr.address());
-                                coord.meta.net_desc = format!(
-                                    "{nic_driver} ({ip_s} static fallback, {io_mode}, {net_queues}q, TLS 1.3 :{TLS_LISTEN_PORT})"
-                                );
-                                health_line = format_health(&ip_s, &coord, &server, &net);
-                                if !banner_printed {
-                                    banner_printed = true;
-                                    let mut s = Serial16550::new(COM1_PORT);
-                                    let _ = writeln!(
-                                        s,
-                                        "[metal-ticker] READY http://{ip_s}:{LISTEN_PORT}/ https://{ip_s}:{TLS_LISTEN_PORT}/ (cores={online_cores}, compute_shards={compute_shards}, io_mode={io_mode}, net_q={net_queues}, driver={nic_driver}, msix={msix_on}, tls={tls_on}, fallback)"
-                                    );
-                                }
-                            }
-                            IpChange::DhcpDeconfigured => {}
-                        }
-                    }
-
-                    // 2. Refresh dynamic health telemetry (timeouts / TLS reqs) and poll HTTP/HTTPS/WS.
-                    let ip_str = net
-                        .leased_ip()
-                        .map(|c| format!("{}", c.address()))
-                        .unwrap_or_else(|| String::from("pending"));
-                    let prev_timeouts = server.timed_out_connections();
-                    let prev_tls_reqs = server.tls_requests_served();
-                    let fx = server.poll(
-                        net.sockets_mut(),
-                        wall_ms,
-                        compute_shards,
-                        &latest_snap_json,
-                        &latest_ws_json,
-                        &health_line,
+                        wdt_pets,
                     );
-                    if server.timed_out_connections() != prev_timeouts
-                        || server.tls_requests_served() != prev_tls_reqs
-                    {
-                        health_line = format_health(&ip_str, &coord, &server, &net);
-                    }
-                    let had_injected_trades = !fx.injected_trades.is_empty();
-                    for trade in fx.injected_trades {
-                        coord.trades_injected += 1;
-                        dispatch_trade(trade);
-                    }
-                    if fx.shutdown_requested && shutdown_at_ms.is_none() {
-                        shutdown_at_ms = Some(uptime_ms);
-                    }
-
-                    // 3. Emit synthetic trades every 100 ms across all compute shards.
-                    if uptime_ms.saturating_sub(last_trade_ms) >= 100 {
-                        last_trade_ms = uptime_ms;
-                        for _ in 0..8 {
-                            let t = generator.next_trade(wall_ms);
-                            coord.trades_generated += 1;
-                            dispatch_trade(t);
-                        }
-                    }
-
-                    // 4. Every 1s: parallel cross-core snapshot + pipelined WAL + WS/WSS broadcast.
-                    if uptime_ms.saturating_sub(last_slide_ms) >= SLIDE_MS {
-                        last_slide_ms = uptime_ms;
-                        let mut rxs = Vec::with_capacity(ap_txs.len());
-                        for tx in &ap_txs {
-                            let (rtx, rrx) = metal_oneshot();
-                            let _ = tx.try_send(ShardCmd::Snapshot(rtx));
-                            rxs.push(rrx);
-                        }
-                        let mut summaries = Vec::with_capacity(compute_shards);
-                        if let Some((ref part0_ref, _)) = part0
-                            && let Ok(s0) = part0_ref.ask(PartitionMsg::Snapshot).await
-                        {
-                            summaries.push(s0);
-                        }
-                        for rrx in rxs {
-                            if let Ok(summary) = rrx.await {
-                                summaries.push(summary);
-                            }
-                        }
-
-                        let wal_summary = coord.publish_slide(&summaries, wall_ms);
-                        if wal.append(coord.reports_published, wall_ms, wal_summary.as_bytes()) {
-                            coord.wal_frames_persisted += 1;
-                        }
-                        latest_snap_json = coord.to_snapshot_json();
-                        latest_ws_json = coord.to_ws_event_json();
-                        health_line = format_health(&ip_str, &coord, &server, &net);
-                        server.broadcast_ws_text(&latest_ws_json);
-                    }
-
-                    // 5. Flush outbound replies immediately, handle clean shutdown, or park on MSI-X.
-                    let (flush_ms, flush_changed) = net.flush();
-                    if let Some(shut_ms) = shutdown_at_ms
-                        && flush_ms.saturating_sub(shut_ms) >= 40
-                    {
-                        for tx in &ap_txs {
-                            let _ = tx.try_send(ShardCmd::Stop);
-                        }
-                        drop(ap_txs);
-                        if let Some((part0_ref, part0_task)) = part0 {
-                            let _ = part0_ref.tell(PartitionMsg::Stop).await;
-                            let exit = part0_task.await;
-                            debug_assert_eq!(exit, ExitReason::Normal);
-                        }
-                        break (
-                            coord.reports_published,
-                            net.tx_drops(),
-                            net.irq_count(),
-                            server.tls_requests_served(),
-                            server.timed_out_connections(),
-                        );
-                    }
-
-                    if polled.socket_changed || flush_changed || had_injected_trades {
-                        yield_now().await;
-                    } else {
-                        let next_trade_ms =
-                            100u64.saturating_sub(flush_ms.saturating_sub(last_trade_ms));
-                        let next_slide_ms =
-                            SLIDE_MS.saturating_sub(flush_ms.saturating_sub(last_slide_ms));
-                        let mut budget = Duration::from_millis(next_trade_ms.min(next_slide_ms));
-                        if shutdown_at_ms.is_some() {
-                            budget = budget.min(Duration::from_millis(5));
-                        }
-                        net.wait_for_activity(budget).await;
-                    }
                 }
-            },
-        );
+
+                if polled.socket_changed || flush_changed || had_injected_trades {
+                    yield_now().await;
+                } else {
+                    let next_trade_ms =
+                        100u64.saturating_sub(flush_ms.saturating_sub(last_trade_ms));
+                    let next_slide_ms =
+                        SLIDE_MS.saturating_sub(flush_ms.saturating_sub(last_slide_ms));
+                    let mut budget = Duration::from_millis(next_trade_ms.min(next_slide_ms));
+                    if shutdown_at_ms.is_some() {
+                        budget = budget.min(Duration::from_millis(5));
+                    }
+                    #[cfg(feature = "qemu-exit")]
+                    if wx_fault_at_ms.is_some() {
+                        budget = budget.min(Duration::from_millis(5));
+                    }
+                    net.wait_for_activity(budget).await;
+                }
+            }
+        },
+    );
 
     let distinct_ap_shards = shared
         .ap_shard_ptrs
@@ -826,7 +1132,7 @@ pub unsafe extern "efiapi" fn efi_main(
         let mut s = Serial16550::new(COM1_PORT);
         let _ = writeln!(
             s,
-            "[metal-ticker] shutdown summary: cores={online_cores}, compute_shards={compute_shards}, ap_shards={distinct_ap_shards}, io_mode={io_mode}, net_q={net_queues}, reports={final_reports}, tls_reqs={final_tls_reqs}, timeouts={final_timeouts}, msix_irqs={final_msix_irqs}, ipi_irqs={}, tx_drops={final_tx_drops}",
+            "[metal-ticker] shutdown summary: cores={online_cores}, compute_shards={compute_shards}, ap_shards={distinct_ap_shards}, io_mode={io_mode}, net_q={net_queues}, reports={final_reports}, tls_reqs={final_tls_reqs}, timeouts={final_timeouts}, wdt_pets={final_wdt_pets}, crash_recovered={crash_recovered_flag}, msix_irqs={final_msix_irqs}, ipi_irqs={}, tx_drops={final_tx_drops}",
             ipi_irq_count()
         );
         let _ = writeln!(s, "GLOMMIO_METAL_TICKER_SMOKE_PASS");
@@ -842,6 +1148,7 @@ pub unsafe extern "efiapi" fn efi_main(
             final_msix_irqs,
             final_tls_reqs,
             final_timeouts,
+            final_wdt_pets,
             distinct_ap_shards,
         );
         // SAFETY: CPL 0 permanent halt on clean exit.

@@ -77,6 +77,8 @@ boot_qemu() {
         -serial "file:$log_file" \
         -no-reboot \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+        -device i6300esb \
+        -watchdog-action reset \
         -bios "$OVMF_BIOS" \
         -drive "id=boot,format=raw,if=none,file=$DISK_IMG" \
         -device virtio-blk-pci,drive=boot,bootindex=1 \
@@ -144,6 +146,16 @@ grep -q "cores=${SMP_CORES}" <<<"$HEALTH"
 grep -q "compute_shards=${EXPECTED_SHARDS}" <<<"$HEALTH"
 grep -q "msix=true" <<<"$HEALTH"
 grep -q "tls=true" <<<"$HEALTH"
+grep -q "crash_recovered=0" <<<"$HEALTH"
+
+METRICS1="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/metrics")"
+grep -q "metal_cores_online ${SMP_CORES}" <<<"$METRICS1"
+grep -q "metal_compute_shards ${EXPECTED_SHARDS}" <<<"$METRICS1"
+grep -q "metal_watchdog_pets_total [1-9]" <<<"$METRICS1"
+grep -q "metal_crash_recovered 0" <<<"$METRICS1"
+LAST_CRASH1="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/api/last-crash")"
+grep -q '"recovered":false' <<<"$LAST_CRASH1"
+echo "    GET /metrics + /api/last-crash (Boot #1) OK (watchdog active, no prior crash)"
 
 echo "==> Measuring 20 sequential HTTP /health RTTs (MSI-X interrupt wakeups)..."
 python3 - "$HOST_PORT" <<'PY'
@@ -309,10 +321,12 @@ cat "$LOG_FILE"
 
 grep -q "GLOMMIO_METAL_TICKER_SMOKE_PASS" "$LOG_FILE"
 grep -q "Hardened W\^X CR3 active" "$LOG_FILE"
+grep -q "Watchdog=i6300esb armed" "$LOG_FILE"
 grep -q "I/O topology: mode=${EXPECTED_IO_MODE}, net_q=1" "$LOG_FILE"
 grep -q "cores=${SMP_CORES}, compute_shards=${EXPECTED_SHARDS}, ap_shards=$((SMP_CORES - 1))" "$LOG_FILE"
 grep -q "tls_reqs=[1-9]" "$LOG_FILE"
 grep -q "timeouts=[1-9]" "$LOG_FILE"
+grep -q "wdt_pets=[1-9]" "$LOG_FILE"
 grep -q "msix_irqs=[1-9]" "$LOG_FILE"
 if [[ "$SMP_CORES" -gt 1 ]]; then
     grep -q "ipi_irqs=[1-9]" "$LOG_FILE"
@@ -321,12 +335,12 @@ grep -q "tx_drops=0" "$LOG_FILE"
 grep -qa "slide=1:" "$NVME_IMG"
 
 # =========================================================================
-# BOOT #2: Cold Reboot Recovery against the EXACT SAME nvme-wal.img
+# BOOT #2: Cold Reboot WAL Recovery + Live Hardware W^X #PF Crash Injection
 # =========================================================================
 HOST_PORT2="$(alloc_port)"
 HOST_TLS_PORT2="$(alloc_port)"
 LOG_FILE2="$WORK_DIR/serial-boot2.log"
-echo "==> Boot #2 (Cold Reboot NVMe WAL Recovery, smp=${SMP_CORES})"
+echo "==> Boot #2 (Cold Reboot NVMe WAL Recovery + Live W^X #PF Crash Dump, smp=${SMP_CORES})"
 boot_qemu "$HOST_PORT2" "$HOST_TLS_PORT2" "$LOG_FILE2"
 
 STATUS_JSON2="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT2}/api/status")"
@@ -344,10 +358,58 @@ print(
 )
 PY
 
-shutdown_qemu "$HOST_PORT2"
-echo "==> Boot #2 serial output:"
+echo "==> Triggering intentional W^X .rdata write fault (#PF PRESENT WRITE KERNEL)..."
+curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT2}/debug/wx-fault" | grep -q "triggering W\^X"
+set +e
+wait "$QEMU_PID"
+FAULT_RC=$?
+set -e
+QEMU_PID=""
+if [[ "$FAULT_RC" -ne 35 ]]; then
+    echo "error: expected QEMU exit 35 (0x11) after W^X #PF, got $FAULT_RC" >&2
+    cat "$LOG_FILE2" >&2
+    exit 1
+fi
+echo "==> Boot #2 serial output (W^X #PF register dump + NVMe crash write):"
 cat "$LOG_FILE2"
 grep -q "recovered=[1-9][0-9]* slides" "$LOG_FILE2"
-grep -q "GLOMMIO_METAL_TICKER_SMOKE_PASS" "$LOG_FILE2"
+grep -q "FATAL CPU EXCEPTION: #PF Page Fault" "$LOG_FILE2"
+grep -q "PRESENT WRITE KERNEL" "$LOG_FILE2"
+grep -q "crash dump persisted to NVMe page .*: ok=true" "$LOG_FILE2"
 
-echo "==> glommio-metal-ticker Items #4 + #5 (TLS 1.3 + WAL Recovery + Auto I/O Topology ${EXPECTED_IO_MODE}) PASSED!"
+# =========================================================================
+# BOOT #3: Cold Reboot Crash-Dump Recovery (/api/last-crash + /metrics)
+# =========================================================================
+HOST_PORT3="$(alloc_port)"
+HOST_TLS_PORT3="$(alloc_port)"
+LOG_FILE3="$WORK_DIR/serial-boot3.log"
+echo "==> Boot #3 (Cold Reboot NVMe Crash-Dump Recovery Verification, smp=${SMP_CORES})"
+boot_qemu "$HOST_PORT3" "$HOST_TLS_PORT3" "$LOG_FILE3"
+
+LAST_CRASH3="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT3}/api/last-crash")"
+echo "    GET /api/last-crash (Boot #3) -> $LAST_CRASH3"
+python3 - "$LAST_CRASH3" <<'PY'
+import json, sys
+c = json.loads(sys.argv[1])
+assert c["recovered"] is True, c
+assert c["kind"] == "cpu_exception", c
+assert c["vector"] == 14, c
+assert c["error_code"] == 3, c
+assert c["rip"] != "0x0000000000000000", c
+assert c["cr2"] != "0x0000000000000000", c
+assert "PRESENT WRITE KERNEL" in c["message"], c
+print(f"    Boot #3 Crash Recovery VERIFIED -> vec=14 (#PF), err=0x3, rip={c['rip']}, cr2={c['cr2']}")
+PY
+
+METRICS3="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT3}/metrics")"
+grep -q "metal_crash_recovered 1" <<<"$METRICS3"
+grep -q "metal_watchdog_pets_total [1-9]" <<<"$METRICS3"
+grep -q "metal_wal_frames_recovered_total [1-9]" <<<"$METRICS3"
+
+shutdown_qemu "$HOST_PORT3"
+echo "==> Boot #3 serial output:"
+cat "$LOG_FILE3"
+grep -q "RECOVERED PRIOR CRASH: kind=cpu_exception vec=14 err=0x3" "$LOG_FILE3"
+grep -q "GLOMMIO_METAL_TICKER_SMOKE_PASS" "$LOG_FILE3"
+
+echo "==> glommio-metal-ticker Items #4 + #5 + #6 (TLS 1.3 + Auto I/O ${EXPECTED_IO_MODE} + W^X #PF Crash Sector + i6300esb Watchdog + /metrics) PASSED!"

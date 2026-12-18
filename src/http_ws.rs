@@ -49,6 +49,9 @@ pub struct HttpTickEffects {
     pub injected_trades: Vec<TradeEvent>,
     /// True if `GET /shutdown` was requested (only active with feature `qemu-exit`).
     pub shutdown_requested: bool,
+    /// True if `GET /debug/wx-fault` was requested (only active with feature `qemu-exit`).
+    #[cfg(feature = "qemu-exit")]
+    pub wx_fault_requested: bool,
     /// Total HTTP/HTTPS requests served during this tick.
     pub requests_served: u64,
 }
@@ -95,6 +98,7 @@ pub struct HttpWsServer {
     tls_config: Option<Arc<ServerConfig>>,
     timeouts: ConnTimeoutConfig,
     timed_out_connections: u64,
+    total_requests_served: u64,
     tls_requests_served: u64,
 }
 
@@ -126,6 +130,7 @@ impl HttpWsServer {
             tls_config,
             timeouts,
             timed_out_connections: 0,
+            total_requests_served: 0,
             tls_requests_served: 0,
         }
     }
@@ -172,6 +177,12 @@ impl HttpWsServer {
         self.timed_out_connections
     }
 
+    /// Total HTTP/HTTPS/WS requests served across plaintext and TLS 1.3 listeners.
+    #[inline]
+    pub const fn total_requests_served(&self) -> u64 {
+        self.total_requests_served
+    }
+
     /// Total HTTP/WS requests served over TLS 1.3 (`:8443`).
     #[inline]
     pub const fn tls_requests_served(&self) -> u64 {
@@ -203,6 +214,8 @@ impl HttpWsServer {
         latest_snapshot_json: &str,
         latest_ws_event_json: &str,
         health_line: &str,
+        metrics_text: &str,
+        last_crash_json: &str,
     ) -> HttpTickEffects {
         let mut effects = HttpTickEffects::default();
 
@@ -346,6 +359,8 @@ impl HttpWsServer {
                                 latest_snapshot_json,
                                 latest_ws_event_json,
                                 health_line,
+                                metrics_text,
+                                last_crash_json,
                                 &mut effects,
                             );
                         }
@@ -397,10 +412,12 @@ impl HttpWsServer {
                 }
             }
 
-            if slot.tls_enabled && effects.requests_served > prev_reqs {
-                self.tls_requests_served = self
-                    .tls_requests_served
-                    .saturating_add(effects.requests_served - prev_reqs);
+            if effects.requests_served > prev_reqs {
+                let delta = effects.requests_served - prev_reqs;
+                self.total_requests_served = self.total_requests_served.saturating_add(delta);
+                if slot.tls_enabled {
+                    self.tls_requests_served = self.tls_requests_served.saturating_add(delta);
+                }
             }
 
             // 4. Encrypt & drain outbound bytes into smoltcp's TCP send buffer.
@@ -477,6 +494,8 @@ fn handle_http_request(
     latest_snapshot_json: &str,
     latest_ws_event_json: &str,
     health_line: &str,
+    metrics_text: &str,
+    last_crash_json: &str,
     effects: &mut HttpTickEffects,
 ) {
     let mut lines = req_head.split("\r\n");
@@ -555,6 +574,22 @@ fn handle_http_request(
         ("GET", "/health") => {
             queue_http_response(slot, "200 OK", "text/plain", health_line.as_bytes());
         }
+        ("GET", "/metrics") => {
+            queue_http_response(
+                slot,
+                "200 OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                metrics_text.as_bytes(),
+            );
+        }
+        ("GET", "/api/last-crash") => {
+            queue_http_response(
+                slot,
+                "200 OK",
+                "application/json",
+                last_crash_json.as_bytes(),
+            );
+        }
         ("POST", "/api/trade") => {
             if let Some(trade) = parse_trade_json(body, now_ms, num_partitions) {
                 let ack = format!(
@@ -576,6 +611,16 @@ fn handle_http_request(
         ("GET", "/shutdown") => {
             effects.shutdown_requested = true;
             queue_http_response(slot, "200 OK", "text/plain", b"bye\n");
+        }
+        #[cfg(feature = "qemu-exit")]
+        ("GET", "/debug/wx-fault") => {
+            effects.wx_fault_requested = true;
+            queue_http_response(
+                slot,
+                "200 OK",
+                "text/plain",
+                b"triggering W^X rodata page fault\n",
+            );
         }
         _ => {
             queue_http_response(slot, "404 Not Found", "text/plain", b"not found\n");
