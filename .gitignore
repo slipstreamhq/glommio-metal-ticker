@@ -1,4 +1,6 @@
 /target
+/bench/target
+/bench/Cargo.lock
 Cargo.lock
 /dist
 *.img

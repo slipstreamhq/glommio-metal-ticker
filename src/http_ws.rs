@@ -1,14 +1,18 @@
 //! Pure `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` multi-connection
-//! HTTP/1.1 + HTTPS (TLS 1.3) + RFC 6455 WebSocket (WS/WSS) server over
-//! [`smoltcp`] TCP sockets, [`glommio_metal_drivers::MetalTlsSession`], and
-//! [`ws_core`], with Slowloris and idle connection timeout eviction.
+//! HTTP/1.1 (with persistent Keep-Alive) + HTTPS (TLS 1.3) + RFC 6455 WebSocket
+//! (WS/WSS) server over [`smoltcp`] TCP sockets,
+//! [`glommio_metal_drivers::MetalTlsSession`], and [`ws_core`], with Slowloris
+//! and idle connection timeout eviction.
 
 #![forbid(unsafe_code)]
 
-use alloc::{format, sync::Arc, vec, vec::Vec};
+use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
+use core::fmt::Write as _;
 
 use bytes::BytesMut;
-use glommio_metal_drivers::{ConnTimeoutConfig, MetalTlsSession, rustls::ServerConfig};
+use glommio_metal_drivers::{
+    ConnTimeoutConfig, MetalTlsSession, configure_low_latency_tcp, rustls::ServerConfig,
+};
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
     socket::tcp::{self, State as TcpState},
@@ -28,19 +32,218 @@ pub const STYLE_CSS: &str = include_str!("../static/style.css");
 pub const APP_JS: &str = include_str!("../static/app.js");
 
 /// Number of concurrent plaintext HTTP/WS TCP slots listening on [`LISTEN_PORT`].
-pub const NUM_HTTP_SLOTS: usize = 6;
+pub const NUM_HTTP_SLOTS: usize = 32;
 /// Number of concurrent TLS 1.3 HTTPS/WSS TCP slots listening on [`TLS_LISTEN_PORT`].
-pub const NUM_TLS_SLOTS: usize = 4;
+pub const NUM_TLS_SLOTS: usize = 8;
 
 /// Plaintext HTTP/WebSocket listening port.
 pub const LISTEN_PORT: u16 = 8080;
 /// TLS 1.3 HTTPS/WSS listening port.
 pub const TLS_LISTEN_PORT: u16 = 8443;
 
-const TCP_RX_BUF_BYTES: usize = 8192;
-const TCP_TX_BUF_BYTES: usize = 24_576;
+const TCP_RX_BUF_BYTES: usize = 32_768;
+const TCP_TX_BUF_BYTES: usize = 65_536;
 const MAX_HTTP_REQ_BYTES: usize = 4096;
 const MAX_WS_TX_BACKLOG: usize = 32_768;
+
+/// Static immutable unikernel descriptors used to lazily format `/health` and
+/// `/metrics` responses on demand.
+#[derive(Debug, Clone, Copy)]
+pub struct StaticTelemetry {
+    pub nic_driver: &'static str,
+    pub io_mode: &'static str,
+    pub net_queues: usize,
+    pub tx_csum_on: bool,
+    pub online_cores: usize,
+    pub compute_shards: usize,
+    pub rss_workers_count: usize,
+    pub free_ram_bytes: u64,
+    pub msix_on: bool,
+    pub tls_on: bool,
+    pub udp_port: u16,
+    pub crash_recovered_flag: u64,
+}
+
+/// Zero-allocation snapshot of live unikernel counters passed by value into
+/// [`HttpWsServer::poll`] so `/health` and `/metrics` are only formatted when
+/// requested.
+#[derive(Debug, Clone, Copy)]
+pub struct LiveTelemetry<'a> {
+    pub ip: &'a str,
+    pub uptime_ms: u64,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub doorbell_rings: u64,
+    pub irq_count: u64,
+    pub ipi_irqs: u64,
+    pub tx_drops: u64,
+    pub udp_rx: u64,
+    pub udp_tx: u64,
+    pub wdt_pets: u64,
+    pub reports_published: u64,
+    pub wal_frames_persisted: u64,
+    pub wal_frames_recovered: u64,
+    pub wal_last_write_us: u64,
+    pub wal_max_write_us: u64,
+    pub trades_total: u64,
+}
+
+/// Formats the `/health` plain-text response into `out` without allocating a
+/// fresh `String` when `out` has sufficient capacity.
+pub fn format_health_into(
+    out: &mut String,
+    st: &StaticTelemetry,
+    live: &LiveTelemetry<'_>,
+    tls_reqs: u64,
+    timeouts: u64,
+    ws_clients: usize,
+) {
+    out.clear();
+    let _ = writeln!(
+        out,
+        "ok driver={} io_mode={} net_q={} tx_csum={} cores={} compute_shards={} ip={} port={LISTEN_PORT} tls_port={TLS_LISTEN_PORT} udp_port={} tls={} tls_reqs={tls_reqs} udp_rx={} timeouts={timeouts} reports={} wal={} wal_recovered={} crash_recovered={} wdt_pets={} ws={ws_clients} msix={} msix_irqs={} ipi_irqs={}",
+        st.nic_driver,
+        st.io_mode,
+        st.net_queues,
+        st.tx_csum_on,
+        st.online_cores,
+        st.compute_shards,
+        live.ip,
+        st.udp_port,
+        st.tls_on,
+        live.udp_rx,
+        live.reports_published,
+        live.wal_frames_persisted,
+        live.wal_frames_recovered,
+        st.crash_recovered_flag,
+        live.wdt_pets,
+        st.msix_on,
+        live.irq_count,
+        live.ipi_irqs,
+    );
+}
+
+/// Formats the Prometheus `/metrics` exposition payload into `out` on demand.
+#[allow(clippy::too_many_arguments)]
+fn format_metrics_into(
+    out: &mut String,
+    st: &StaticTelemetry,
+    live: &LiveTelemetry<'_>,
+    total_reqs: u64,
+    tls_reqs: u64,
+    timeouts: u64,
+    ws_clients: usize,
+) {
+    out.clear();
+    let _ = write!(
+        out,
+        "# HELP metal_uptime_seconds Unikernel uptime in seconds.\n\
+         # TYPE metal_uptime_seconds gauge\n\
+         metal_uptime_seconds {}.{:03}\n\
+         # HELP metal_cores_online Online SMP CPU cores.\n\
+         # TYPE metal_cores_online gauge\n\
+         metal_cores_online {}\n\
+         # HELP metal_compute_shards Active compute partition shards.\n\
+         # TYPE metal_compute_shards gauge\n\
+         metal_compute_shards {}\n\
+         # HELP metal_net_queues Active hardware NIC RX/TX queue pairs.\n\
+         # TYPE metal_net_queues gauge\n\
+         metal_net_queues {}\n\
+         # HELP metal_rss_net_workers Active secondary per-core RSS network workers.\n\
+         # TYPE metal_rss_net_workers gauge\n\
+         metal_rss_net_workers {}\n\
+         # HELP metal_net_tx_csum_offload Whether NIC hardware TX L4 checksum offload is enabled.\n\
+         # TYPE metal_net_tx_csum_offload gauge\n\
+         metal_net_tx_csum_offload {}\n\
+         # HELP metal_phys_ram_bytes Free physical RAM discovered at boot.\n\
+         # TYPE metal_phys_ram_bytes gauge\n\
+         metal_phys_ram_bytes {}\n\
+         # HELP metal_net_rx_packets_total Total Ethernet frames received on Queue 0.\n\
+         # TYPE metal_net_rx_packets_total counter\n\
+         metal_net_rx_packets_total {}\n\
+         # HELP metal_net_tx_packets_total Total Ethernet frames transmitted on Queue 0.\n\
+         # TYPE metal_net_tx_packets_total counter\n\
+         metal_net_tx_packets_total {}\n\
+         # HELP metal_net_doorbell_rings_total Total RX + TX MMIO doorbell writes on Queue 0 (SPDK batched).\n\
+         # TYPE metal_net_doorbell_rings_total counter\n\
+         metal_net_doorbell_rings_total {}\n\
+         # HELP metal_udp_rx_datagrams_total Total zero-copy UDP datagrams received on :9000.\n\
+         # TYPE metal_udp_rx_datagrams_total counter\n\
+         metal_udp_rx_datagrams_total {}\n\
+         # HELP metal_udp_tx_datagrams_total Total zero-copy UDP datagrams transmitted on :9000.\n\
+         # TYPE metal_udp_tx_datagrams_total counter\n\
+         metal_udp_tx_datagrams_total {}\n\
+         # HELP metal_net_msix_irqs_total Total NIC PCIe MSI-X interrupts serviced.\n\
+         # TYPE metal_net_msix_irqs_total counter\n\
+         metal_net_msix_irqs_total {}\n\
+         # HELP metal_ipi_irqs_total Total cross-core Dekker wake IPIs serviced.\n\
+         # TYPE metal_ipi_irqs_total counter\n\
+         metal_ipi_irqs_total {}\n\
+         # HELP metal_net_tx_drops_total Total NIC TX frames dropped.\n\
+         # TYPE metal_net_tx_drops_total counter\n\
+         metal_net_tx_drops_total {}\n\
+         # HELP metal_http_requests_total Total HTTP/HTTPS/WS requests served.\n\
+         # TYPE metal_http_requests_total counter\n\
+         metal_http_requests_total {total_reqs}\n\
+         # HELP metal_tls_requests_total Total TLS 1.3 HTTPS/WSS requests served.\n\
+         # TYPE metal_tls_requests_total counter\n\
+         metal_tls_requests_total {tls_reqs}\n\
+         # HELP metal_conn_timeouts_total Total idle/Slowloris connections evicted.\n\
+         # TYPE metal_conn_timeouts_total counter\n\
+         metal_conn_timeouts_total {timeouts}\n\
+         # HELP metal_ws_clients Active upgraded WebSocket clients.\n\
+         # TYPE metal_ws_clients gauge\n\
+         metal_ws_clients {ws_clients}\n\
+         # HELP metal_wal_frames_persisted_total Durable journal-core WAL frames written.\n\
+         # TYPE metal_wal_frames_persisted_total counter\n\
+         metal_wal_frames_persisted_total {}\n\
+         # HELP metal_wal_frames_recovered_total WAL frames recovered on cold boot.\n\
+         # TYPE metal_wal_frames_recovered_total gauge\n\
+         metal_wal_frames_recovered_total {}\n\
+         # HELP metal_wal_write_last_us Duration of most recent NVMe WAL write+flush in microseconds.\n\
+         # TYPE metal_wal_write_last_us gauge\n\
+         metal_wal_write_last_us {}\n\
+         # HELP metal_wal_write_max_us Peak NVMe WAL write+flush duration in microseconds.\n\
+         # TYPE metal_wal_write_max_us gauge\n\
+         metal_wal_write_max_us {}\n\
+         # HELP metal_watchdog_pets_total Total Intel i6300esb hardware watchdog heartbeats.\n\
+         # TYPE metal_watchdog_pets_total counter\n\
+         metal_watchdog_pets_total {}\n\
+         # HELP metal_crash_recovered Whether a prior CRC32C crash dump was recovered on boot.\n\
+         # TYPE metal_crash_recovered gauge\n\
+         metal_crash_recovered {}\n\
+         # HELP metal_trades_total Total synthetic + externally injected trades processed.\n\
+         # TYPE metal_trades_total counter\n\
+         metal_trades_total {}\n\
+         # HELP metal_reports_published_total Total Top-10 slide reports emitted.\n\
+         # TYPE metal_reports_published_total counter\n\
+         metal_reports_published_total {}\n",
+        live.uptime_ms / 1000,
+        live.uptime_ms % 1000,
+        st.online_cores,
+        st.compute_shards,
+        st.net_queues,
+        st.rss_workers_count,
+        u64::from(st.tx_csum_on),
+        st.free_ram_bytes,
+        live.rx_packets,
+        live.tx_packets,
+        live.doorbell_rings,
+        live.udp_rx,
+        live.udp_tx,
+        live.irq_count,
+        live.ipi_irqs,
+        live.tx_drops,
+        live.wal_frames_persisted,
+        live.wal_frames_recovered,
+        live.wal_last_write_us,
+        live.wal_max_write_us,
+        live.wdt_pets,
+        st.crash_recovered_flag,
+        live.trades_total,
+        live.reports_published,
+    );
+}
 
 /// Side-effect returned from handling an HTTP/HTTPS/WS tick.
 #[derive(Debug, Default)]
@@ -58,8 +261,11 @@ pub struct HttpTickEffects {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnMode {
-    /// Reading an HTTP/1.1 request.
+    /// Reading an HTTP/1.1 request (initial or persistent keep-alive).
     HttpRead,
+    /// Streaming an HTTP/1.1 response on a persistent keep-alive connection,
+    /// then returning to [`ConnMode::HttpRead`] once drained.
+    HttpWriteKeepAlive,
     /// Streaming an HTTP/1.1 response then closing the TCP/TLS connection.
     HttpWriteClose,
     /// Upgraded RFC 6455 WebSocket (`/ws/live`, plain or over TLS 1.3).
@@ -97,9 +303,12 @@ pub struct HttpWsServer {
     slots: Vec<ConnSlot>,
     tls_config: Option<Arc<ServerConfig>>,
     timeouts: ConnTimeoutConfig,
+    static_telemetry: StaticTelemetry,
     timed_out_connections: u64,
     total_requests_served: u64,
     tls_requests_served: u64,
+    tls_scratch: Vec<u8>,
+    body_scratch: String,
 }
 
 impl HttpWsServer {
@@ -109,6 +318,7 @@ impl HttpWsServer {
         sockets: &mut SocketSet<'_>,
         tls_config: Option<Arc<ServerConfig>>,
         timeouts: ConnTimeoutConfig,
+        static_telemetry: StaticTelemetry,
     ) -> Self {
         let total = NUM_HTTP_SLOTS
             + if tls_config.is_some() {
@@ -129,9 +339,12 @@ impl HttpWsServer {
             slots,
             tls_config,
             timeouts,
+            static_telemetry,
             timed_out_connections: 0,
             total_requests_served: 0,
             tls_requests_served: 0,
+            tls_scratch: Vec::with_capacity(4096),
+            body_scratch: String::with_capacity(4096),
         }
     }
 
@@ -139,6 +352,7 @@ impl HttpWsServer {
         let rx = tcp::SocketBuffer::new(vec![0u8; TCP_RX_BUF_BYTES]);
         let tx = tcp::SocketBuffer::new(vec![0u8; TCP_TX_BUF_BYTES]);
         let mut sock = tcp::Socket::new(rx, tx);
+        configure_low_latency_tcp(&mut sock);
         sock.listen(port).expect("tcp listen");
         let handle = sockets.add(sock);
         ConnSlot {
@@ -150,7 +364,7 @@ impl HttpWsServer {
             was_active: false,
             last_activity_ms: 0,
             rx_buf: BytesMut::with_capacity(1024),
-            tx_buf: Vec::new(),
+            tx_buf: Vec::with_capacity(1024),
             tx_off: 0,
         }
     }
@@ -175,12 +389,6 @@ impl HttpWsServer {
     #[inline]
     pub const fn timed_out_connections(&self) -> u64 {
         self.timed_out_connections
-    }
-
-    /// Total HTTP/HTTPS/WS requests served across plaintext and TLS 1.3 listeners.
-    #[inline]
-    pub const fn total_requests_served(&self) -> u64 {
-        self.total_requests_served
     }
 
     /// Total HTTP/WS requests served over TLS 1.3 (`:8443`).
@@ -213,18 +421,24 @@ impl HttpWsServer {
         num_partitions: usize,
         latest_snapshot_json: &str,
         latest_ws_event_json: &str,
-        health_line: &str,
-        metrics_text: &str,
+        live_telemetry: &LiveTelemetry<'_>,
         last_crash_json: &str,
+        #[cfg(feature = "qemu-exit")] wal_bench: &mut impl FnMut(usize, usize) -> String,
     ) -> HttpTickEffects {
         let mut effects = HttpTickEffects::default();
+        let mut ws_clients = self.ws_client_count();
+        let static_telemetry = self.static_telemetry;
 
         for slot in &mut self.slots {
             let sock = sockets.get_mut::<tcp::Socket<'_>>(slot.handle);
 
             // Re-arm closed or aborted sockets for fresh incoming connections.
             if !sock.is_open() {
+                if slot.mode == ConnMode::WebSocket {
+                    ws_clients = ws_clients.saturating_sub(1);
+                }
                 slot.reset();
+                configure_low_latency_tcp(sock);
                 let _ = sock.listen(slot.port);
                 continue;
             }
@@ -256,7 +470,7 @@ impl HttpWsServer {
             let mut tls_failed = false;
             let mut tls_peer_closed = false;
             if sock.can_recv() {
-                let mut tmp = [0u8; 2048];
+                let mut tmp = [0u8; 4096];
                 while sock.can_recv() {
                     let max_read = if let Some(tls) = &slot.tls {
                         tls.rx_capacity_remaining().min(tmp.len())
@@ -284,14 +498,14 @@ impl HttpWsServer {
             }
 
             if let Some(tls) = &mut slot.tls {
-                let mut decrypted = Vec::new();
-                match tls.poll(&mut decrypted) {
+                self.tls_scratch.clear();
+                match tls.poll(&mut self.tls_scratch) {
                     Ok(st) => {
-                        if !decrypted.is_empty() {
+                        if !self.tls_scratch.is_empty() {
                             slot.last_activity_ms = now_ms;
                             let avail = (MAX_HTTP_REQ_BYTES * 2).saturating_sub(slot.rx_buf.len());
-                            let take = decrypted.len().min(avail);
-                            slot.rx_buf.extend_from_slice(&decrypted[..take]);
+                            let take = self.tls_scratch.len().min(avail);
+                            slot.rx_buf.extend_from_slice(&self.tls_scratch[..take]);
                         }
                         if st.peer_closed || st.closed {
                             tls_peer_closed = true;
@@ -304,6 +518,9 @@ impl HttpWsServer {
             }
 
             if tls_failed {
+                if slot.mode == ConnMode::WebSocket {
+                    ws_clients = ws_clients.saturating_sub(1);
+                }
                 sock.abort();
                 slot.reset();
                 continue;
@@ -320,11 +537,16 @@ impl HttpWsServer {
             } else {
                 match slot.mode {
                     ConnMode::HttpRead => idle_ms >= self.timeouts.http_header_ms,
-                    ConnMode::HttpWriteClose => idle_ms >= self.timeouts.write_stall_ms,
+                    ConnMode::HttpWriteKeepAlive | ConnMode::HttpWriteClose => {
+                        idle_ms >= self.timeouts.write_stall_ms
+                    }
                     ConnMode::WebSocket => idle_ms >= self.timeouts.ws_idle_ms,
                 }
             };
             if timed_out {
+                if slot.mode == ConnMode::WebSocket {
+                    ws_clients = ws_clients.saturating_sub(1);
+                }
                 self.timed_out_connections = self.timed_out_connections.saturating_add(1);
                 sock.abort();
                 slot.reset();
@@ -341,28 +563,52 @@ impl HttpWsServer {
                                 core::str::from_utf8(&slot.rx_buf[..hdr_end]).unwrap_or("");
                             parse_content_length(req_head)
                         };
-                        let total_needed = hdr_end + content_len;
-                        if slot.rx_buf.len() >= total_needed || content_len > MAX_HTTP_REQ_BYTES {
-                            let raw = slot.rx_buf.split().freeze();
-                            let req_head = core::str::from_utf8(&raw[..hdr_end]).unwrap_or("");
-                            let body = if content_len > 0 && raw.len() >= total_needed {
-                                core::str::from_utf8(&raw[hdr_end..total_needed]).unwrap_or("")
-                            } else {
-                                ""
-                            };
-                            handle_http_request(
+                        if content_len > MAX_HTTP_REQ_BYTES {
+                            queue_http_response(
                                 slot,
-                                req_head,
-                                body,
-                                now_ms,
-                                num_partitions,
-                                latest_snapshot_json,
-                                latest_ws_event_json,
-                                health_line,
-                                metrics_text,
-                                last_crash_json,
-                                &mut effects,
+                                "413 Payload Too Large",
+                                "text/plain",
+                                b"request body too large\n",
+                                false,
                             );
+                            slot.rx_buf.clear();
+                        } else {
+                            let body_start = hdr_end + 4;
+                            let total_needed = body_start + content_len;
+                            if slot.rx_buf.len() >= total_needed {
+                                let raw = slot.rx_buf.split_to(total_needed).freeze();
+                                let req_head = core::str::from_utf8(&raw[..hdr_end]).unwrap_or("");
+                                let body = if content_len > 0 {
+                                    core::str::from_utf8(&raw[body_start..total_needed])
+                                        .unwrap_or("")
+                                } else {
+                                    ""
+                                };
+                                let was_ws = slot.mode == ConnMode::WebSocket;
+                                handle_http_request(
+                                    slot,
+                                    req_head,
+                                    body,
+                                    now_ms,
+                                    num_partitions,
+                                    latest_snapshot_json,
+                                    latest_ws_event_json,
+                                    &static_telemetry,
+                                    live_telemetry,
+                                    self.total_requests_served,
+                                    self.tls_requests_served,
+                                    self.timed_out_connections,
+                                    ws_clients,
+                                    &mut self.body_scratch,
+                                    last_crash_json,
+                                    #[cfg(feature = "qemu-exit")]
+                                    wal_bench,
+                                    &mut effects,
+                                );
+                                if !was_ws && slot.mode == ConnMode::WebSocket {
+                                    ws_clients = ws_clients.saturating_add(1);
+                                }
+                            }
                         }
                     } else if slot.rx_buf.len() >= MAX_HTTP_REQ_BYTES {
                         queue_http_response(
@@ -370,13 +616,14 @@ impl HttpWsServer {
                             "400 Bad Request",
                             "text/plain",
                             b"request header too large\n",
+                            false,
                         );
                         slot.rx_buf.clear();
                     } else if sock.state() == TcpState::CloseWait || tls_peer_closed {
                         sock.close();
                     }
                 }
-                ConnMode::HttpWriteClose => {}
+                ConnMode::HttpWriteKeepAlive | ConnMode::HttpWriteClose => {}
                 ConnMode::WebSocket => {
                     while let Ok(Some(frame)) = decode_ws_frame(&mut slot.rx_buf, true, 4096) {
                         slot.last_activity_ms = now_ms;
@@ -389,6 +636,7 @@ impl HttpWsServer {
                                 let close = encode_ws_frame(true, OPCODE_CLOSE, None, &[]);
                                 slot.tx_buf.extend_from_slice(&close);
                                 slot.mode = ConnMode::HttpWriteClose;
+                                ws_clients = ws_clients.saturating_sub(1);
                                 break;
                             }
                             OPCODE_TEXT
@@ -430,16 +678,19 @@ impl HttpWsServer {
                 if slot.mode == ConnMode::HttpWriteClose && slot.tx_buf.is_empty() {
                     tls.queue_close_notify();
                 }
-                let mut ignored = Vec::new();
-                if tls.poll(&mut ignored).is_err() {
+                self.tls_scratch.clear();
+                if tls.poll(&mut self.tls_scratch).is_err() {
+                    if slot.mode == ConnMode::WebSocket {
+                        ws_clients = ws_clients.saturating_sub(1);
+                    }
                     sock.abort();
                     slot.reset();
                     continue;
                 }
-                if !ignored.is_empty() {
+                if !self.tls_scratch.is_empty() {
                     let avail = (MAX_HTTP_REQ_BYTES * 2).saturating_sub(slot.rx_buf.len());
-                    let take = ignored.len().min(avail);
-                    slot.rx_buf.extend_from_slice(&ignored[..take]);
+                    let take = self.tls_scratch.len().min(avail);
+                    slot.rx_buf.extend_from_slice(&self.tls_scratch[..take]);
                 }
                 while !tls.pending_ciphertext().is_empty() && sock.can_send() {
                     match sock.send_slice(tls.pending_ciphertext()) {
@@ -450,12 +701,24 @@ impl HttpWsServer {
                         }
                     }
                 }
-                if slot.mode == ConnMode::HttpWriteClose
-                    && slot.tx_buf.is_empty()
-                    && tls.tx_flushed()
-                    && sock.state() == TcpState::Established
-                {
-                    sock.close();
+                if slot.tx_buf.is_empty() && tls.tx_flushed() {
+                    match slot.mode {
+                        ConnMode::HttpWriteKeepAlive => {
+                            slot.mode = ConnMode::HttpRead;
+                            if tls_peer_closed || sock.state() == TcpState::CloseWait {
+                                sock.close();
+                            }
+                        }
+                        ConnMode::HttpWriteClose
+                            if matches!(
+                                sock.state(),
+                                TcpState::Established | TcpState::CloseWait
+                            ) =>
+                        {
+                            sock.close();
+                        }
+                        _ => {}
+                    }
                 }
             } else {
                 while slot.tx_off < slot.tx_buf.len() && sock.can_send() {
@@ -471,11 +734,24 @@ impl HttpWsServer {
                     slot.tx_buf.clear();
                     slot.tx_off = 0;
                 }
-                if slot.mode == ConnMode::HttpWriteClose
-                    && slot.tx_buf.is_empty()
-                    && sock.state() == TcpState::Established
-                {
-                    sock.close();
+                if slot.tx_buf.is_empty() {
+                    match slot.mode {
+                        ConnMode::HttpWriteKeepAlive => {
+                            slot.mode = ConnMode::HttpRead;
+                            if sock.state() == TcpState::CloseWait {
+                                sock.close();
+                            }
+                        }
+                        ConnMode::HttpWriteClose
+                            if matches!(
+                                sock.state(),
+                                TcpState::Established | TcpState::CloseWait
+                            ) =>
+                        {
+                            sock.close();
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -493,9 +769,15 @@ fn handle_http_request(
     num_partitions: usize,
     latest_snapshot_json: &str,
     latest_ws_event_json: &str,
-    health_line: &str,
-    metrics_text: &str,
+    static_telemetry: &StaticTelemetry,
+    live_telemetry: &LiveTelemetry<'_>,
+    total_reqs_before: u64,
+    tls_reqs_before: u64,
+    timeouts: u64,
+    ws_clients: usize,
+    body_scratch: &mut String,
     last_crash_json: &str,
+    #[cfg(feature = "qemu-exit")] wal_bench: &mut impl FnMut(usize, usize) -> String,
     effects: &mut HttpTickEffects,
 ) {
     let mut lines = req_head.split("\r\n");
@@ -503,6 +785,7 @@ fn handle_http_request(
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("/");
+    let version = parts.next().unwrap_or("HTTP/1.1");
     let path = raw_path.split('?').next().unwrap_or(raw_path);
 
     effects.requests_served += 1;
@@ -532,11 +815,14 @@ fn handle_http_request(
                     "400 Bad Request",
                     "text/plain",
                     b"invalid WebSocket upgrade headers\n",
+                    false,
                 );
                 return;
             }
         }
     }
+
+    let keep_alive = should_keep_alive(req_head, version);
 
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -545,6 +831,7 @@ fn handle_http_request(
                 "200 OK",
                 "text/html; charset=utf-8",
                 INDEX_HTML.as_bytes(),
+                keep_alive,
             );
         }
         ("GET", "/style.css") => {
@@ -553,6 +840,7 @@ fn handle_http_request(
                 "200 OK",
                 "text/css; charset=utf-8",
                 STYLE_CSS.as_bytes(),
+                keep_alive,
             );
         }
         ("GET", "/app.js") => {
@@ -561,6 +849,7 @@ fn handle_http_request(
                 "200 OK",
                 "application/javascript; charset=utf-8",
                 APP_JS.as_bytes(),
+                keep_alive,
             );
         }
         ("GET", "/api/status") => {
@@ -569,17 +858,45 @@ fn handle_http_request(
                 "200 OK",
                 "application/json",
                 latest_snapshot_json.as_bytes(),
+                keep_alive,
             );
         }
         ("GET", "/health") => {
-            queue_http_response(slot, "200 OK", "text/plain", health_line.as_bytes());
+            let tls_reqs_now = tls_reqs_before.saturating_add(u64::from(slot.tls_enabled));
+            format_health_into(
+                body_scratch,
+                static_telemetry,
+                live_telemetry,
+                tls_reqs_now,
+                timeouts,
+                ws_clients,
+            );
+            queue_http_response(
+                slot,
+                "200 OK",
+                "text/plain",
+                body_scratch.as_bytes(),
+                keep_alive,
+            );
         }
         ("GET", "/metrics") => {
+            let total_reqs_now = total_reqs_before.saturating_add(1);
+            let tls_reqs_now = tls_reqs_before.saturating_add(u64::from(slot.tls_enabled));
+            format_metrics_into(
+                body_scratch,
+                static_telemetry,
+                live_telemetry,
+                total_reqs_now,
+                tls_reqs_now,
+                timeouts,
+                ws_clients,
+            );
             queue_http_response(
                 slot,
                 "200 OK",
                 "text/plain; version=0.0.4; charset=utf-8",
-                metrics_text.as_bytes(),
+                body_scratch.as_bytes(),
+                keep_alive,
             );
         }
         ("GET", "/api/last-crash") => {
@@ -588,29 +905,39 @@ fn handle_http_request(
                 "200 OK",
                 "application/json",
                 last_crash_json.as_bytes(),
+                keep_alive,
             );
         }
         ("POST", "/api/trade") => {
             if let Some(trade) = parse_trade_json(body, now_ms, num_partitions) {
-                let ack = format!(
-                    "{{\"accepted\":true,\"ticker\":\"{}\",\"partition\":{}}}\n",
+                body_scratch.clear();
+                let _ = writeln!(
+                    body_scratch,
+                    "{{\"accepted\":true,\"ticker\":\"{}\",\"partition\":{}}}",
                     trade.ticker, trade.partition
                 );
                 effects.injected_trades.push(trade);
-                queue_http_response(slot, "202 Accepted", "application/json", ack.as_bytes());
+                queue_http_response(
+                    slot,
+                    "202 Accepted",
+                    "application/json",
+                    body_scratch.as_bytes(),
+                    keep_alive,
+                );
             } else {
                 queue_http_response(
                     slot,
                     "400 Bad Request",
                     "application/json",
                     b"{\"accepted\":false,\"error\":\"expected ticker, price_cents, qty\"}\n",
+                    keep_alive,
                 );
             }
         }
         #[cfg(feature = "qemu-exit")]
         ("GET", "/shutdown") => {
             effects.shutdown_requested = true;
-            queue_http_response(slot, "200 OK", "text/plain", b"bye\n");
+            queue_http_response(slot, "200 OK", "text/plain", b"bye\n", false);
         }
         #[cfg(feature = "qemu-exit")]
         ("GET", "/debug/wx-fault") => {
@@ -620,22 +947,91 @@ fn handle_http_request(
                 "200 OK",
                 "text/plain",
                 b"triggering W^X rodata page fault\n",
+                false,
+            );
+        }
+        #[cfg(feature = "qemu-exit")]
+        ("GET", "/bench/wal") => {
+            let pages = parse_query_usize(raw_path, "pages", 128);
+            let qd = parse_query_usize(raw_path, "qd", 1);
+            let json = wal_bench(pages, qd);
+            queue_http_response(
+                slot,
+                "200 OK",
+                "application/json",
+                json.as_bytes(),
+                keep_alive,
             );
         }
         _ => {
-            queue_http_response(slot, "404 Not Found", "text/plain", b"not found\n");
+            queue_http_response(
+                slot,
+                "404 Not Found",
+                "text/plain",
+                b"not found\n",
+                keep_alive,
+            );
         }
     }
 }
 
-fn queue_http_response(slot: &mut ConnSlot, status: &str, content_type: &str, body: &[u8]) {
-    let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    slot.tx_buf.extend_from_slice(head.as_bytes());
+fn push_usize_ascii(buf: &mut Vec<u8>, mut n: usize) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    buf.extend_from_slice(&tmp[i..]);
+}
+
+fn queue_http_response(
+    slot: &mut ConnSlot,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    keep_alive: bool,
+) {
+    slot.tx_buf.reserve(128 + body.len());
+    slot.tx_buf.extend_from_slice(b"HTTP/1.1 ");
+    slot.tx_buf.extend_from_slice(status.as_bytes());
+    slot.tx_buf.extend_from_slice(b"\r\nContent-Type: ");
+    slot.tx_buf.extend_from_slice(content_type.as_bytes());
+    slot.tx_buf.extend_from_slice(b"\r\nContent-Length: ");
+    push_usize_ascii(&mut slot.tx_buf, body.len());
+    if keep_alive {
+        slot.tx_buf
+            .extend_from_slice(b"\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n");
+        slot.mode = ConnMode::HttpWriteKeepAlive;
+    } else {
+        slot.tx_buf
+            .extend_from_slice(b"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+        slot.mode = ConnMode::HttpWriteClose;
+    }
     slot.tx_buf.extend_from_slice(body);
-    slot.mode = ConnMode::HttpWriteClose;
+}
+
+fn should_keep_alive(req_head: &str, version: &str) -> bool {
+    for line in req_head.split("\r\n").skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("connection")
+        {
+            for token in v.split(',') {
+                let tok = token.trim();
+                if tok.eq_ignore_ascii_case("close") {
+                    return false;
+                }
+                if tok.eq_ignore_ascii_case("keep-alive") {
+                    return true;
+                }
+            }
+        }
+    }
+    !version.eq_ignore_ascii_case("HTTP/1.0")
 }
 
 fn parse_content_length(req_head: &str) -> usize {
@@ -648,4 +1044,20 @@ fn parse_content_length(req_head: &str) -> usize {
         }
     }
     0
+}
+
+#[cfg(feature = "qemu-exit")]
+fn parse_query_usize(raw_path: &str, key: &str, default: usize) -> usize {
+    let Some((_, qs)) = raw_path.split_once('?') else {
+        return default;
+    };
+    for pair in qs.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+            && let Ok(n) = v.parse::<usize>()
+        {
+            return n;
+        }
+    }
+    default
 }

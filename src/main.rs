@@ -34,9 +34,9 @@ use core::{
 use actor_core::{Actor, ActorContext, ExitReason, LocalReplyTo};
 use glommio_metal_drivers::{
     ConnTimeoutConfig, CrashDumpRecord, EcamRegion, IoTopologyPolicy, IpChange, MetalBlockDevice,
-    MetalDevices, MetalNetPool, MetalNetStack, MetalNetWorkerSpec, MetalTimeProvider,
-    MetalUdpSocket, NetStackConfig, NvmeCrashSink, ProbeConfig, build_tls13_server_config,
-    collect_pci_mmio_ranges, generate_self_signed_ed25519, read_crash_sector, seed_metal_rng,
+    MetalDevices, MetalNetPool, MetalNetWorkerSpec, MetalTimeProvider, MetalUdpSocket,
+    NetStackConfig, NvmeCrashSink, ProbeConfig, build_tls13_server_config, collect_pci_mmio_ranges,
+    generate_self_signed_ed25519, read_crash_sector, seed_metal_rng,
 };
 use glommio_metal_hal::{
     DirectMapFrameProvider,
@@ -63,7 +63,10 @@ use journal_core::{
 };
 
 use crate::{
-    http_ws::{HttpWsServer, LISTEN_PORT, TLS_LISTEN_PORT},
+    http_ws::{
+        HttpWsServer, LISTEN_PORT, LiveTelemetry, StaticTelemetry, TLS_LISTEN_PORT,
+        format_health_into,
+    },
     ticker::{
         CoordinatorState, PartitionState, PartitionSummary, RuntimeMetadata, SLIDE_MS,
         SlideHistoryEntry, TICKER_UNIVERSE, TradeEvent, TradeGenerator,
@@ -377,6 +380,66 @@ impl WalStore {
             false
         }
     }
+
+    #[cfg(feature = "qemu-exit")]
+    fn bench_durable_wal(&mut self, pages: usize, qd: usize) -> String {
+        let Some(dev) = &mut self.disk else {
+            return String::from("{\"error\":\"no WAL disk\"}\n");
+        };
+        let pages = pages.clamp(1, 512);
+        let qd = qd.clamp(1, 32);
+        let total_pages = Self::wal_page_limit(dev);
+        if total_pages <= 32 {
+            return String::from("{\"error\":\"disk too small\"}\n");
+        }
+        let usable = (total_pages - 16).min(512);
+        let effective_qd = if dev.is_nvme() { qd } else { 1 };
+        let mut frames: Vec<Vec<u8>> = (0..qd).map(|_| Vec::with_capacity(144)).collect();
+        let mut payload_buf = String::with_capacity(64);
+        let t0_ns = now().as_nanos();
+        let mut written = 0usize;
+        while written < pages {
+            let batch = (pages - written).min(qd);
+            for (slot, frame) in frames.iter_mut().take(batch).enumerate() {
+                let idx = written + slot;
+                let seq = (idx + 1) as u64;
+                frame.clear();
+                frame.extend_from_slice(&encode_segment_header());
+                payload_buf.clear();
+                let _ = write!(payload_buf, "slide={seq}:GLOM=10000:NVDA=9000:AAPL=8000");
+                let _ = encode_event_frame(
+                    "metal-ticker",
+                    seq,
+                    seq * 1_000_000,
+                    payload_buf.as_bytes(),
+                    DEFAULT_MAX_FRAME_BYTES,
+                    frame,
+                );
+            }
+            if batch == 1 {
+                let page_idx = 16 + ((written as u64) % usable);
+                if dev.write_page_and_flush(page_idx, &frames[0]).is_err() {
+                    return String::from("{\"error\":\"nvme write failed\"}\n");
+                }
+            } else {
+                let mut refs: [(u64, &[u8]); 32] = [(0, &[]); 32];
+                for (slot, frame) in frames.iter().take(batch).enumerate() {
+                    let page_idx = 16 + (((written + slot) as u64) % usable);
+                    refs[slot] = (page_idx, frame.as_slice());
+                }
+                if dev.write_pages_and_flush(&refs[..batch]).is_err() {
+                    return String::from("{\"error\":\"nvme batch write failed\"}\n");
+                }
+            }
+            written += batch;
+        }
+        let elapsed_us = now().as_nanos().saturating_sub(t0_ns).div_ceil(1000).max(1);
+        let iops = (pages as u64).saturating_mul(1_000_000) / elapsed_us;
+        let avg_us = elapsed_us / (pages as u64);
+        format!(
+            "{{\"engine\":\"glommio-metal-nvme\",\"pages\":{pages},\"qd\":{qd},\"effective_qd\":{effective_qd},\"elapsed_us\":{elapsed_us},\"iops\":{iops},\"avg_us\":{avg_us}}}\n"
+        )
+    }
 }
 
 /// Messages processed locally by each core's `actor-core` [`PartitionActor`].
@@ -438,29 +501,42 @@ async fn rss_net_worker_task(
     let queue_index = stack.queue_index();
     let tx_csum = stack.tx_csum_offload();
     let io_mode = shared.io_mode;
-    let mut udp = MetalUdpSocket::bind(stack.sockets_mut(), UDP_QUOTE_PORT, 32, 32)
+    let mut udp = MetalUdpSocket::bind(stack.sockets_mut(), UDP_QUOTE_PORT, 64, 64)
         .expect("bind AP RSS UDP :9000");
+    let pong_bytes =
+        format!("PONG core={shard_idx} driver={driver} io_mode={io_mode} tx_csum={tx_csum}\n")
+            .into_bytes();
+    let mut replies: Vec<(smoltcp::wire::IpEndpoint, Option<String>)> = Vec::with_capacity(32);
 
     while !shared.stop_rss_workers.load(Ordering::Acquire) {
         let polled = stack.poll();
         let rx_pkts = stack.rx_packets();
-        let mut replies: Vec<(smoltcp::wire::IpEndpoint, String)> = Vec::new();
+        replies.clear();
         while let Some((ep, resp)) = udp.try_recv_in_place(stack.sockets_mut(), |data, ep| {
             let cmd = core::str::from_utf8(data).unwrap_or("").trim();
-            let reply = if cmd.eq_ignore_ascii_case("PING") {
-                format!(
-                    "PONG core={shard_idx} driver={driver} io_mode={io_mode} tx_csum={tx_csum}\n"
-                )
+            if cmd.eq_ignore_ascii_case("PING") {
+                (ep, None)
             } else {
-                format!("OK core={shard_idx} queue={queue_index} rx={rx_pkts}\n")
-            };
-            (ep, reply)
+                (
+                    ep,
+                    Some(format!(
+                        "OK core={shard_idx} queue={queue_index} rx={rx_pkts}\n"
+                    )),
+                )
+            }
         }) {
             replies.push((ep, resp));
         }
         let had_udp = !replies.is_empty();
-        for (ep, reply) in replies {
-            let _ = udp.try_send(stack.sockets_mut(), ep, reply.as_bytes());
+        for (ep, reply) in replies.drain(..) {
+            match reply {
+                None => {
+                    let _ = udp.try_send(stack.sockets_mut(), ep, &pong_bytes);
+                }
+                Some(custom) => {
+                    let _ = udp.try_send(stack.sockets_mut(), ep, custom.as_bytes());
+                }
+            }
         }
         let (_, flush_changed) = stack.flush();
         if polled.socket_changed || flush_changed || had_udp {
@@ -735,9 +811,25 @@ pub unsafe extern "efiapi" fn efi_main(
     );
     let rss_workers_count = pool.workers.len();
     let mut net = pool.primary;
-    let mut udp = MetalUdpSocket::bind(net.sockets_mut(), UDP_QUOTE_PORT, 32, 32)
+    let mut udp = MetalUdpSocket::bind(net.sockets_mut(), UDP_QUOTE_PORT, 64, 64)
         .expect("bind zero-copy UDP :9000");
-    let mut server = HttpWsServer::new(net.sockets_mut(), Some(tls_cfg), timeouts);
+    let free_ram_bytes = kernel.free_bytes();
+    let static_telemetry = StaticTelemetry {
+        nic_driver: net.driver_name(),
+        io_mode,
+        net_queues: usize::from(net_queues),
+        tx_csum_on,
+        online_cores,
+        compute_shards,
+        rss_workers_count,
+        free_ram_bytes,
+        msix_on: net.msix_enabled(),
+        tls_on: true,
+        udp_port: UDP_QUOTE_PORT,
+        crash_recovered_flag,
+    };
+    let mut server =
+        HttpWsServer::new(net.sockets_mut(), Some(tls_cfg), timeouts, static_telemetry);
 
     let msix_label = if net.msix_enabled() { "MSI-X" } else { "poll" };
     let meta = RuntimeMetadata {
@@ -795,7 +887,6 @@ pub unsafe extern "efiapi" fn efi_main(
         ap_shard_ptrs,
     });
 
-    let free_ram_bytes = kernel.free_bytes();
     let (
         final_reports,
         final_tx_drops,
@@ -893,145 +984,19 @@ pub unsafe extern "efiapi" fn efi_main(
             #[cfg(feature = "qemu-exit")]
             let mut wx_fault_at_ms: Option<u64> = None;
 
-            let format_health = |ip: &str,
-                                 coord: &CoordinatorState,
-                                 server: &HttpWsServer,
-                                 net: &MetalNetStack<'_>,
-                                 udp: &MetalUdpSocket,
-                                 wdt_pets: u64|
-             -> String {
-                format!(
-                    "ok driver={nic_driver} io_mode={io_mode} net_q={net_queues} tx_csum={tx_csum_on} cores={online_cores} compute_shards={compute_shards} ip={ip} port={LISTEN_PORT} tls_port={TLS_LISTEN_PORT} udp_port={UDP_QUOTE_PORT} tls={tls_on} tls_reqs={} udp_rx={} timeouts={} reports={} wal={} wal_recovered={} crash_recovered={crash_recovered_flag} wdt_pets={wdt_pets} ws={} msix={msix_on} msix_irqs={} ipi_irqs={}\n",
-                    server.tls_requests_served(),
-                    udp.rx_datagrams(),
-                    server.timed_out_connections(),
-                    coord.reports_published,
-                    coord.wal_frames_persisted,
-                    coord.wal_frames_recovered,
-                    server.ws_client_count(),
-                    net.irq_count(),
-                    ipi_irq_count()
-                )
-            };
+            enum UdpReply {
+                Pong,
+                Health,
+                Custom(String),
+            }
 
-            let format_metrics = |uptime_ms: u64,
-                                  coord: &CoordinatorState,
-                                  server: &HttpWsServer,
-                                  net: &MetalNetStack<'_>,
-                                  udp: &MetalUdpSocket,
-                                  wal: &WalStore,
-                                  wdt_pets: u64|
-             -> String {
-                format!(
-                    "# HELP metal_uptime_seconds Unikernel uptime in seconds.\n\
-                     # TYPE metal_uptime_seconds gauge\n\
-                     metal_uptime_seconds {}.{:03}\n\
-                     # HELP metal_cores_online Online SMP CPU cores.\n\
-                     # TYPE metal_cores_online gauge\n\
-                     metal_cores_online {online_cores}\n\
-                     # HELP metal_compute_shards Active compute partition shards.\n\
-                     # TYPE metal_compute_shards gauge\n\
-                     metal_compute_shards {compute_shards}\n\
-                     # HELP metal_net_queues Active hardware NIC RX/TX queue pairs.\n\
-                     # TYPE metal_net_queues gauge\n\
-                     metal_net_queues {net_queues}\n\
-                     # HELP metal_rss_net_workers Active secondary per-core RSS network workers.\n\
-                     # TYPE metal_rss_net_workers gauge\n\
-                     metal_rss_net_workers {rss_workers_count}\n\
-                     # HELP metal_net_tx_csum_offload Whether NIC hardware TX L4 checksum offload is enabled.\n\
-                     # TYPE metal_net_tx_csum_offload gauge\n\
-                     metal_net_tx_csum_offload {}\n\
-                     # HELP metal_phys_ram_bytes Free physical RAM discovered at boot.\n\
-                     # TYPE metal_phys_ram_bytes gauge\n\
-                     metal_phys_ram_bytes {free_ram_bytes}\n\
-                     # HELP metal_net_rx_packets_total Total Ethernet frames received on Queue 0.\n\
-                     # TYPE metal_net_rx_packets_total counter\n\
-                     metal_net_rx_packets_total {}\n\
-                     # HELP metal_net_tx_packets_total Total Ethernet frames transmitted on Queue 0.\n\
-                     # TYPE metal_net_tx_packets_total counter\n\
-                     metal_net_tx_packets_total {}\n\
-                     # HELP metal_net_doorbell_rings_total Total RX + TX MMIO doorbell writes on Queue 0 (SPDK batched).\n\
-                     # TYPE metal_net_doorbell_rings_total counter\n\
-                     metal_net_doorbell_rings_total {}\n\
-                     # HELP metal_udp_rx_datagrams_total Total zero-copy UDP datagrams received on :9000.\n\
-                     # TYPE metal_udp_rx_datagrams_total counter\n\
-                     metal_udp_rx_datagrams_total {}\n\
-                     # HELP metal_udp_tx_datagrams_total Total zero-copy UDP datagrams transmitted on :9000.\n\
-                     # TYPE metal_udp_tx_datagrams_total counter\n\
-                     metal_udp_tx_datagrams_total {}\n\
-                     # HELP metal_net_msix_irqs_total Total NIC PCIe MSI-X interrupts serviced.\n\
-                     # TYPE metal_net_msix_irqs_total counter\n\
-                     metal_net_msix_irqs_total {}\n\
-                     # HELP metal_ipi_irqs_total Total cross-core Dekker wake IPIs serviced.\n\
-                     # TYPE metal_ipi_irqs_total counter\n\
-                     metal_ipi_irqs_total {}\n\
-                     # HELP metal_net_tx_drops_total Total NIC TX frames dropped.\n\
-                     # TYPE metal_net_tx_drops_total counter\n\
-                     metal_net_tx_drops_total {}\n\
-                     # HELP metal_http_requests_total Total HTTP/HTTPS/WS requests served.\n\
-                     # TYPE metal_http_requests_total counter\n\
-                     metal_http_requests_total {}\n\
-                     # HELP metal_tls_requests_total Total TLS 1.3 HTTPS/WSS requests served.\n\
-                     # TYPE metal_tls_requests_total counter\n\
-                     metal_tls_requests_total {}\n\
-                     # HELP metal_conn_timeouts_total Total idle/Slowloris connections evicted.\n\
-                     # TYPE metal_conn_timeouts_total counter\n\
-                     metal_conn_timeouts_total {}\n\
-                     # HELP metal_ws_clients Active upgraded WebSocket clients.\n\
-                     # TYPE metal_ws_clients gauge\n\
-                     metal_ws_clients {}\n\
-                     # HELP metal_wal_frames_persisted_total Durable journal-core WAL frames written.\n\
-                     # TYPE metal_wal_frames_persisted_total counter\n\
-                     metal_wal_frames_persisted_total {}\n\
-                     # HELP metal_wal_frames_recovered_total WAL frames recovered on cold boot.\n\
-                     # TYPE metal_wal_frames_recovered_total gauge\n\
-                     metal_wal_frames_recovered_total {}\n\
-                     # HELP metal_wal_write_last_us Duration of most recent NVMe WAL write+flush in microseconds.\n\
-                     # TYPE metal_wal_write_last_us gauge\n\
-                     metal_wal_write_last_us {}\n\
-                     # HELP metal_wal_write_max_us Peak NVMe WAL write+flush duration in microseconds.\n\
-                     # TYPE metal_wal_write_max_us gauge\n\
-                     metal_wal_write_max_us {}\n\
-                     # HELP metal_watchdog_pets_total Total Intel i6300esb hardware watchdog heartbeats.\n\
-                     # TYPE metal_watchdog_pets_total counter\n\
-                     metal_watchdog_pets_total {wdt_pets}\n\
-                     # HELP metal_crash_recovered Whether a prior CRC32C crash dump was recovered on boot.\n\
-                     # TYPE metal_crash_recovered gauge\n\
-                     metal_crash_recovered {crash_recovered_flag}\n\
-                     # HELP metal_trades_total Total synthetic + externally injected trades processed.\n\
-                     # TYPE metal_trades_total counter\n\
-                     metal_trades_total {}\n\
-                     # HELP metal_reports_published_total Total Top-10 slide reports emitted.\n\
-                     # TYPE metal_reports_published_total counter\n\
-                     metal_reports_published_total {}\n",
-                    uptime_ms / 1000,
-                    uptime_ms % 1000,
-                    u64::from(tx_csum_on),
-                    net.rx_packets(),
-                    net.tx_packets(),
-                    net.doorbell_rings(),
-                    udp.rx_datagrams(),
-                    udp.tx_datagrams(),
-                    net.irq_count(),
-                    ipi_irq_count(),
-                    net.tx_drops(),
-                    server.total_requests_served(),
-                    server.tls_requests_served(),
-                    server.timed_out_connections(),
-                    server.ws_client_count(),
-                    coord.wal_frames_persisted,
-                    coord.wal_frames_recovered,
-                    wal.last_write_us,
-                    wal.max_write_us,
-                    coord.trades_generated + coord.trades_injected,
-                    coord.reports_published,
-                )
-            };
-
-            let wdt_pets_now = watchdog.as_ref().map_or(0, |w| w.pet_count());
-            let mut health_line = format_health("pending", &coord, &server, &net, &udp, wdt_pets_now);
-            let mut metrics_text =
-                format_metrics(0, &coord, &server, &net, &udp, &wal, wdt_pets_now);
+            let udp_pong_bytes = format!(
+                "PONG core=0 driver={nic_driver} io_mode={io_mode} tx_csum={tx_csum_on}\n"
+            )
+            .into_bytes();
+            let mut udp_replies: Vec<(smoltcp::wire::IpEndpoint, UdpReply)> = Vec::with_capacity(64);
+            let mut udp_health_buf = String::with_capacity(384);
+            let mut leased_ip_str = String::from("pending");
 
             loop {
                 // 1. Advance `smoltcp` (SPDK batched RX/TX doorbells) + DHCPv4 + SharedIpConfig.
@@ -1049,7 +1014,6 @@ pub unsafe extern "efiapi" fn efi_main(
                 }
 
                 if let Some(change) = polled.ip_change {
-                    let wdt_pets = watchdog.as_ref().map_or(0, |w| w.pet_count());
                     match change {
                         IpChange::DhcpConfigured { cidr, router } => {
                             coord.meta.net_desc = format!(
@@ -1062,12 +1026,8 @@ pub unsafe extern "efiapi" fn efi_main(
                                 mac[4],
                                 mac[5]
                             );
-                            let ip_s = format!("{}", cidr.address());
-                            health_line =
-                                format_health(&ip_s, &coord, &server, &net, &udp, wdt_pets);
-                            metrics_text = format_metrics(
-                                uptime_ms, &coord, &server, &net, &udp, &wal, wdt_pets,
-                            );
+                            leased_ip_str.clear();
+                            let _ = write!(leased_ip_str, "{}", cidr.address());
                             if !banner_printed {
                                 banner_printed = true;
                                 let mut s = MetalSerial::new();
@@ -1077,54 +1037,54 @@ pub unsafe extern "efiapi" fn efi_main(
                                 );
                                 let _ = writeln!(
                                     s,
-                                    "[metal-ticker] READY http://{ip_s}:{LISTEN_PORT}/ https://{ip_s}:{TLS_LISTEN_PORT}/ udp://{ip_s}:{UDP_QUOTE_PORT} (cores={online_cores}, compute_shards={compute_shards}, io_mode={io_mode}, net_q={net_queues}, tx_csum={tx_csum_on}, driver={nic_driver}, msix={msix_on}, tls={tls_on}, wal={})",
+                                    "[metal-ticker] READY http://{leased_ip_str}:{LISTEN_PORT}/ https://{leased_ip_str}:{TLS_LISTEN_PORT}/ udp://{leased_ip_str}:{UDP_QUOTE_PORT} (cores={online_cores}, compute_shards={compute_shards}, io_mode={io_mode}, net_q={net_queues}, tx_csum={tx_csum_on}, driver={nic_driver}, msix={msix_on}, tls={tls_on}, wal={})",
                                     wal.label()
                                 );
                             }
                         }
                         IpChange::StaticFallback { cidr, .. } => {
-                            let ip_s = format!("{}", cidr.address());
+                            leased_ip_str.clear();
+                            let _ = write!(leased_ip_str, "{}", cidr.address());
                             coord.meta.net_desc = format!(
-                                "{nic_driver} ({ip_s} static fallback, {io_mode}, {net_queues}q, tx_csum={tx_csum_on}, TLS 1.3 :{TLS_LISTEN_PORT}, UDP :{UDP_QUOTE_PORT})"
-                            );
-                            health_line =
-                                format_health(&ip_s, &coord, &server, &net, &udp, wdt_pets);
-                            metrics_text = format_metrics(
-                                uptime_ms, &coord, &server, &net, &udp, &wal, wdt_pets,
+                                "{nic_driver} ({leased_ip_str} static fallback, {io_mode}, {net_queues}q, tx_csum={tx_csum_on}, TLS 1.3 :{TLS_LISTEN_PORT}, UDP :{UDP_QUOTE_PORT})"
                             );
                             if !banner_printed {
                                 banner_printed = true;
                                 let mut s = MetalSerial::new();
                                 let _ = writeln!(
                                     s,
-                                    "[metal-ticker] READY http://{ip_s}:{LISTEN_PORT}/ https://{ip_s}:{TLS_LISTEN_PORT}/ udp://{ip_s}:{UDP_QUOTE_PORT} (cores={online_cores}, compute_shards={compute_shards}, io_mode={io_mode}, net_q={net_queues}, tx_csum={tx_csum_on}, driver={nic_driver}, msix={msix_on}, tls={tls_on}, fallback)"
+                                    "[metal-ticker] READY http://{leased_ip_str}:{LISTEN_PORT}/ https://{leased_ip_str}:{TLS_LISTEN_PORT}/ udp://{leased_ip_str}:{UDP_QUOTE_PORT} (cores={online_cores}, compute_shards={compute_shards}, io_mode={io_mode}, net_q={net_queues}, tx_csum={tx_csum_on}, driver={nic_driver}, msix={msix_on}, tls={tls_on}, fallback)"
                                 );
                             }
                         }
-                        IpChange::DhcpDeconfigured => {}
+                        IpChange::DhcpDeconfigured => {
+                            leased_ip_str.clear();
+                            leased_ip_str.push_str("pending");
+                        }
                     }
                 }
 
-                // 2a. Zero-copy bare-metal UDP :9000 quote/ping fast path.
-                let mut udp_replies: Vec<(smoltcp::wire::IpEndpoint, String)> = Vec::new();
+                // 2a. Zero-copy, zero-allocation bare-metal UDP :9000 quote/ping fast path.
+                udp_replies.clear();
                 while let Some((ep, reply)) =
                     udp.try_recv_in_place(net.sockets_mut(), |payload, ep| {
                         let req = core::str::from_utf8(payload).unwrap_or("").trim();
                         let reply = if req.eq_ignore_ascii_case("PING") {
-                            format!(
-                                "PONG core=0 driver={nic_driver} io_mode={io_mode} tx_csum={tx_csum_on}\n"
-                            )
+                            UdpReply::Pong
                         } else if req.eq_ignore_ascii_case("HEALTH") {
-                            health_line.clone()
+                            UdpReply::Health
                         } else if let Some(rep) = &coord.latest_report
                             && let Some(top1) = rep.top.first()
                         {
-                            format!(
+                            UdpReply::Custom(format!(
                                 "QUOTE leader={} vol={} vwap_cents={} reports={} core=0\n",
                                 top1.ticker, top1.volume, top1.vwap_cents, coord.reports_published
-                            )
+                            ))
                         } else {
-                            format!("QUOTE pending reports={} core=0\n", coord.reports_published)
+                            UdpReply::Custom(format!(
+                                "QUOTE pending reports={} core=0\n",
+                                coord.reports_published
+                            ))
                         };
                         (ep, reply)
                     })
@@ -1132,44 +1092,83 @@ pub unsafe extern "efiapi" fn efi_main(
                     udp_replies.push((ep, reply));
                 }
                 let had_udp = !udp_replies.is_empty();
-                for (ep, reply) in udp_replies {
-                    let _ = udp.try_send(net.sockets_mut(), ep, reply.as_bytes());
+                let wdt_pets_now = watchdog.as_ref().map_or(0, |w| w.pet_count());
+                for (ep, reply) in udp_replies.drain(..) {
+                    match reply {
+                        UdpReply::Pong => {
+                            let _ = udp.try_send(net.sockets_mut(), ep, &udp_pong_bytes);
+                        }
+                        UdpReply::Health => {
+                            let snap = LiveTelemetry {
+                                ip: &leased_ip_str,
+                                uptime_ms,
+                                rx_packets: net.rx_packets(),
+                                tx_packets: net.tx_packets(),
+                                doorbell_rings: net.doorbell_rings(),
+                                irq_count: net.irq_count(),
+                                ipi_irqs: ipi_irq_count(),
+                                tx_drops: net.tx_drops(),
+                                udp_rx: udp.rx_datagrams(),
+                                udp_tx: udp.tx_datagrams(),
+                                wdt_pets: wdt_pets_now,
+                                reports_published: coord.reports_published,
+                                wal_frames_persisted: coord.wal_frames_persisted,
+                                wal_frames_recovered: coord.wal_frames_recovered,
+                                wal_last_write_us: wal.last_write_us,
+                                wal_max_write_us: wal.max_write_us,
+                                trades_total: coord.trades_generated + coord.trades_injected,
+                            };
+                            format_health_into(
+                                &mut udp_health_buf,
+                                &static_telemetry,
+                                &snap,
+                                server.tls_requests_served(),
+                                server.timed_out_connections(),
+                                server.ws_client_count(),
+                            );
+                            let _ =
+                                udp.try_send(net.sockets_mut(), ep, udp_health_buf.as_bytes());
+                        }
+                        UdpReply::Custom(msg) => {
+                            let _ = udp.try_send(net.sockets_mut(), ep, msg.as_bytes());
+                        }
+                    }
                 }
 
-                // 2b. Refresh dynamic health/metrics telemetry and poll HTTP/HTTPS/WS.
-                let ip_str = net
-                    .leased_ip()
-                    .map(|c| format!("{}", c.address()))
-                    .unwrap_or_else(|| String::from("pending"));
-                if had_udp {
-                    let wdt_pets = watchdog.as_ref().map_or(0, |w| w.pet_count());
-                    health_line = format_health(&ip_str, &coord, &server, &net, &udp, wdt_pets);
-                    metrics_text =
-                        format_metrics(uptime_ms, &coord, &server, &net, &udp, &wal, wdt_pets);
-                }
-                let prev_timeouts = server.timed_out_connections();
-                let prev_tls_reqs = server.tls_requests_served();
-                let prev_total_reqs = server.total_requests_served();
+                // 2b. Zero-alloc counter snapshot + HTTP/HTTPS/WS keep-alive poll
+                //     (`/health` and `/metrics` are lazily formatted only on request).
+                let live_telemetry = LiveTelemetry {
+                    ip: &leased_ip_str,
+                    uptime_ms,
+                    rx_packets: net.rx_packets(),
+                    tx_packets: net.tx_packets(),
+                    doorbell_rings: net.doorbell_rings(),
+                    irq_count: net.irq_count(),
+                    ipi_irqs: ipi_irq_count(),
+                    tx_drops: net.tx_drops(),
+                    udp_rx: udp.rx_datagrams(),
+                    udp_tx: udp.tx_datagrams(),
+                    wdt_pets: wdt_pets_now,
+                    reports_published: coord.reports_published,
+                    wal_frames_persisted: coord.wal_frames_persisted,
+                    wal_frames_recovered: coord.wal_frames_recovered,
+                    wal_last_write_us: wal.last_write_us,
+                    wal_max_write_us: wal.max_write_us,
+                    trades_total: coord.trades_generated + coord.trades_injected,
+                };
                 let fx = server.poll(
                     net.sockets_mut(),
                     wall_ms,
                     compute_shards,
                     &latest_snap_json,
                     &latest_ws_json,
-                    &health_line,
-                    &metrics_text,
+                    &live_telemetry,
                     &last_crash_json,
+                    #[cfg(feature = "qemu-exit")]
+                    &mut |pages, qd| wal.bench_durable_wal(pages, qd),
                 );
-                if server.timed_out_connections() != prev_timeouts
-                    || server.tls_requests_served() != prev_tls_reqs
-                    || server.total_requests_served() != prev_total_reqs
-                {
-                    let wdt_pets = watchdog.as_ref().map_or(0, |w| w.pet_count());
-                    health_line = format_health(&ip_str, &coord, &server, &net, &udp, wdt_pets);
-                    metrics_text =
-                        format_metrics(uptime_ms, &coord, &server, &net, &udp, &wal, wdt_pets);
-                }
                 let had_injected_trades = !fx.injected_trades.is_empty();
+                let had_http_reqs = fx.requests_served > 0;
                 for trade in fx.injected_trades {
                     coord.trades_injected += 1;
                     dispatch_trade(trade);
@@ -1219,10 +1218,6 @@ pub unsafe extern "efiapi" fn efi_main(
                     }
                     latest_snap_json = coord.to_snapshot_json();
                     latest_ws_json = coord.to_ws_event_json();
-                    let wdt_pets = watchdog.as_ref().map_or(0, |w| w.pet_count());
-                    health_line = format_health(&ip_str, &coord, &server, &net, &udp, wdt_pets);
-                    metrics_text =
-                        format_metrics(uptime_ms, &coord, &server, &net, &udp, &wal, wdt_pets);
                     server.broadcast_ws_text(&latest_ws_json);
                 }
 
@@ -1265,7 +1260,12 @@ pub unsafe extern "efiapi" fn efi_main(
                     );
                 }
 
-                if polled.socket_changed || flush_changed || had_injected_trades || had_udp {
+                if polled.socket_changed
+                    || flush_changed
+                    || had_injected_trades
+                    || had_udp
+                    || had_http_reqs
+                {
                     yield_now().await;
                 } else {
                     let next_trade_ms =

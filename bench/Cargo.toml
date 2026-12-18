@@ -1,0 +1,19 @@
+[package]
+name = "glommio-metal-bench"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+publish = false
+
+[dependencies]
+futures-lite = "2"
+glommio = { git = "https://github.com/glommio/glommio.git", rev = "689063b8" }
+journal-core = { version = "0.1.1", default-features = false }
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1.12"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
