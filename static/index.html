@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>glommio-metal-ticker - Bare-Metal UEFI Unikernel Top-10 Aggregator</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="pulse-dot" id="wsDot"></div>
+      <div>
+        <h1>glommio-metal-ticker</h1>
+        <p class="subtitle">
+          Zero-Linux Bare-Metal UEFI Unikernel Top-10 Stock Aggregator &middot;
+          <code>glommio-metal-hal</code> + <code>shardheap</code> + <code>actor-core</code> + <code>ws-core</code> + <code>smoltcp</code>
+        </p>
+      </div>
+    </div>
+    <div class="badges">
+      <span class="badge" id="wsBadge">Connecting...</span>
+      <span class="badge badge-dim" id="windowBadge">Window: --</span>
+      <a class="badge badge-link" href="/api/status" target="_blank">/api/status</a>
+      <a class="badge badge-link" href="/health" target="_blank">/health</a>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">Trades Consumed</div>
+        <div class="kpi-value" id="kpiConsumed">0</div>
+        <div class="kpi-sub" id="kpiGenerated">Generator: on</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Window Volume</div>
+        <div class="kpi-value" id="kpiVolume">0</div>
+        <div class="kpi-sub" id="kpiNotional">Notional: $0.00</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Reports Published</div>
+        <div class="kpi-value" id="kpiReports">0</div>
+        <div class="kpi-sub" id="kpiStatsPublished">Ticker stats: 0</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Aligned Watermark (min)</div>
+        <div class="kpi-value mono" id="kpiWatermark">--:--:--</div>
+        <div class="kpi-sub" id="kpiWindowRange">Waiting for first slide...</div>
+      </div>
+    </section>
+
+    <section class="main-grid">
+      <div class="panel panel-primary">
+        <div class="panel-header">
+          <h2>Top Most-Traded Stocks (4 Partition Actors)</h2>
+          <span class="pill" id="activeTickersPill">0 active tickers</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Ticker</th>
+                <th>Part</th>
+                <th class="num">Shares</th>
+                <th class="bar-col">Volume Share</th>
+                <th class="num">VWAP</th>
+                <th class="num">Range (L / H)</th>
+                <th class="num">Notional</th>
+                <th class="num">Trades</th>
+              </tr>
+            </thead>
+            <tbody id="topTableBody">
+              <tr>
+                <td colspan="9" class="empty-row">
+                  Waiting for first bare-metal actor slide...
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <aside class="side-stack">
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Partition Branches &amp; Watermarks</h2>
+            <span class="pill" id="shardsPill">4p / bare-metal</span>
+          </div>
+          <div id="partitionList" class="partition-list"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Unikernel Runtime &amp; Hardware</h2>
+          </div>
+          <dl class="meta-list" id="topologyMeta">
+            <dt>NIC / Net</dt><dd id="metaBrokers" class="mono">--</dd>
+            <dt>Storage / WAL</dt><dd id="metaTrades" class="mono">--</dd>
+            <dt>Allocator</dt><dd id="metaStats" class="mono">--</dd>
+            <dt>Target</dt><dd id="metaTop" class="mono">--</dd>
+          </dl>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Recent Window Slides</h2>
+          </div>
+          <div id="historyList" class="history-list"></div>
+        </div>
+      </aside>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

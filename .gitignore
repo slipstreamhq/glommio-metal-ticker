@@ -1,0 +1,8 @@
+/target
+Cargo.lock
+/dist
+*.img
+*.efi
+*.log
+.env
+.env.*

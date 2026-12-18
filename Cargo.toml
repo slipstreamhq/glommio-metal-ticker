@@ -1,0 +1,37 @@
+[package]
+name         = "glommio-metal-ticker"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.100"
+license      = "Apache-2.0 OR MIT"
+description  = "Pure-Rust bare-metal UEFI unikernel Top-10 stock ticker over glommio-metal-hal, shardheap, glommio-metal-runtime, glommio-metal-drivers (VirtIO/NVMe/AWS ENA), actor-core, journal-core, ws-core, and smoltcp."
+repository   = "https://github.com/slipstreamhq/glommio-metal-ticker"
+publish      = false
+
+[features]
+default   = []
+# Enables GET /shutdown -> isa-debug-exit (0x10) for local QEMU automated tests.
+# Never enable this feature in production or AWS EC2 images.
+qemu-exit = []
+
+[dependencies]
+actor-core = { version = "0.2.2", default-features = false }
+bytes = { version = "1", default-features = false }
+glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "36f3c01" }
+glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "85b5888", default-features = false, features = ["alloc"] }
+glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "afdf225" }
+glommio-metal-shardheap = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "85b5888" }
+journal-core = { version = "0.1.1", default-features = false }
+smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "socket-udp", "socket-dhcpv4"] }
+# Force pure-software SHA-1 on UEFI/bare-metal targets (avoids SSE/SHA-NI intrinsics at -O0).
+sha1 = { version = "0.10", default-features = false, features = ["force-soft"] }
+ws-core = { git = "https://github.com/slipstreamhq/ws-core.git", rev = "9cfef1b", default-features = false }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic         = "abort"
+opt-level     = 3
+lto           = "thin"
+codegen-units = 1

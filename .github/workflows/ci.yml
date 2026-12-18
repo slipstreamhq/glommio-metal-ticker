@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  uefi-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-uefi
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --target x86_64-unknown-uefi -- -D warnings
+      - run: cargo clippy --target x86_64-unknown-uefi --features qemu-exit -- -D warnings
+      - run: cargo build --release --target x86_64-unknown-uefi
+      - run: python3 scripts/make-uefi-gpt-img.py target/x86_64-unknown-uefi/release/glommio-metal-ticker.efi dist/ci-test.img 64
+      - run: bash -n scripts/*.sh
