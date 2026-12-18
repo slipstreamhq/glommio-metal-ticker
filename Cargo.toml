@@ -17,10 +17,10 @@ qemu-exit = []
 [dependencies]
 actor-core = { version = "0.2.2", default-features = false }
 bytes = { version = "1", default-features = false }
-glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "29ecbb0", features = ["metal-net", "tls"] }
-glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "c1ded1a", default-features = false, features = ["alloc"] }
-glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "9c7048f" }
-glommio-metal-shardheap = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "c1ded1a" }
+glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "d0f3072", features = ["metal-net", "tls"] }
+glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "4df4c4e", default-features = false, features = ["alloc"] }
+glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "aec96f0" }
+glommio-metal-shardheap = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "4df4c4e" }
 journal-core = { version = "0.1.1", default-features = false }
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "socket-udp", "socket-dhcpv4"] }
 # Force pure-software SHA-1 on UEFI/bare-metal targets (avoids SSE/SHA-NI intrinsics at -O0).

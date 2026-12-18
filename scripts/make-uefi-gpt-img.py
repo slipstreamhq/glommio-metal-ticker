@@ -15,8 +15,22 @@ SECTOR = 512
 ESP_START_LBA = 2048  # 1 MiB aligned
 
 
-def make_fat32_partition(efi_bytes: bytes, part_sectors: int) -> bytearray:
-    """Create a minimal spec-compliant FAT32 filesystem containing /EFI/BOOT/BOOTX64.EFI."""
+def fat_short_name_11(filename: str) -> bytes:
+    """Encode an uppercase 8.3 FAT filename (e.g. BOOTX64.EFI, BOOTAA64.EFI) to 11 bytes."""
+    base = os.path.basename(filename).upper()
+    if "." in base:
+        stem, ext = base.split(".", 1)
+    else:
+        stem, ext = base, ""
+    if len(stem) > 8 or len(ext) > 3:
+        raise ValueError(f"EFI filename must fit FAT 8.3 format, got {filename!r}")
+    return (stem.ljust(8) + ext.ljust(3)).encode("ascii")
+
+
+def make_fat32_partition(
+    efi_bytes: bytes, part_sectors: int, boot_filename: str = "BOOTX64.EFI"
+) -> bytearray:
+    """Create a minimal spec-compliant FAT32 filesystem containing /EFI/BOOT/<boot_filename>."""
     reserved_sectors = 32
     num_fats = 2
     spc = 1  # 512-byte clusters so small (~32 MiB) partitions easily stay >65525 clusters?
@@ -130,11 +144,13 @@ def make_fat32_partition(efi_bytes: bytes, part_sectors: int) -> bytearray:
     img[c3 + 32 : c3 + 64] = dir_entry(b"..         ", 0x10, 0, 0)
     img[c3 + 64 : c3 + 96] = dir_entry(b"BOOT       ", 0x10, 4, 0)
 
-    # /EFI/BOOT (cluster 4): ., .., BOOTX64.EFI
+    # /EFI/BOOT (cluster 4): ., .., <boot_filename> (BOOTX64.EFI or BOOTAA64.EFI)
     c4 = cluster_off(4)
     img[c4 : c4 + 32] = dir_entry(b".          ", 0x10, 4, 0)
     img[c4 + 32 : c4 + 64] = dir_entry(b"..         ", 0x10, 3, 0)
-    img[c4 + 64 : c4 + 96] = dir_entry(b"BOOTX64 EFI", 0x20, 5, len(efi_bytes))
+    img[c4 + 64 : c4 + 96] = dir_entry(
+        fat_short_name_11(boot_filename), 0x20, 5, len(efi_bytes)
+    )
 
     # Write BOOTX64.EFI starting at cluster 5
     c5 = cluster_off(5)
@@ -143,9 +159,17 @@ def make_fat32_partition(efi_bytes: bytes, part_sectors: int) -> bytearray:
     return img
 
 
-def build_gpt_image(efi_path: str, out_path: str, total_mib: int) -> None:
+def build_gpt_image(
+    efi_path: str, out_path: str, total_mib: int, boot_filename: str | None = None
+) -> None:
     with open(efi_path, "rb") as f:
         efi_bytes = f.read()
+
+    if boot_filename is None:
+        if "aarch64" in efi_path.lower() or "bootaa64" in efi_path.lower():
+            boot_filename = "BOOTAA64.EFI"
+        else:
+            boot_filename = "BOOTX64.EFI"
 
     if total_mib < 40:
         raise ValueError("total_mib must be at least 40 MiB for FAT32 ESP + GPT")
@@ -157,7 +181,7 @@ def build_gpt_image(efi_path: str, out_path: str, total_mib: int) -> None:
     last_usable_lba = total_sectors - 34
     assert esp_end_lba <= last_usable_lba
 
-    fat32 = make_fat32_partition(efi_bytes, esp_sectors)
+    fat32 = make_fat32_partition(efi_bytes, esp_sectors, boot_filename)
 
     # Deterministic UUIDs for reproducible builds.
     disk_guid = uuid.UUID("776f6d6d-696f-4d65-7461-6c5469636b00").bytes_le
@@ -222,13 +246,17 @@ def build_gpt_image(efi_path: str, out_path: str, total_mib: int) -> None:
 
     print(
         f"Built UEFI GPT disk image: {out_path} ({total_mib} MiB sparse, "
-        f"BOOTX64.EFI={len(efi_bytes)} bytes)"
+        f"/EFI/BOOT/{boot_filename}={len(efi_bytes)} bytes)"
     )
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3 or len(sys.argv) > 4:
-        print(f"usage: {sys.argv[0]} <BOOTX64.EFI> <output.img> [size_mib=1024]", file=sys.stderr)
+    if len(sys.argv) < 3 or len(sys.argv) > 5:
+        print(
+            f"usage: {sys.argv[0]} <EFI_BIN> <output.img> [size_mib=1024] [boot_filename=auto]",
+            file=sys.stderr,
+        )
         sys.exit(2)
-    size_mib = int(sys.argv[3]) if len(sys.argv) == 4 else 1024
-    build_gpt_image(sys.argv[1], sys.argv[2], size_mib)
+    size_mib = int(sys.argv[3]) if len(sys.argv) >= 4 else 1024
+    boot_name = sys.argv[4] if len(sys.argv) == 5 else None
+    build_gpt_image(sys.argv[1], sys.argv[2], size_mib, boot_name)

@@ -41,15 +41,15 @@ use glommio_metal_drivers::{
 use glommio_metal_hal::{
     DirectMapFrameProvider,
     addr::DirectMapOffset,
-    arch::x86_64::{COM1_PORT, Serial16550},
     frame_alloc::PhysFrameAllocator,
     tsc::TscCalibration,
     uefi_abi::{Handle, Status, SystemTable},
 };
 use glommio_metal_runtime::{
     CrashEvent, MetalOneshotSender, MetalReceiver, MetalTakeCell,
-    arch::x86_64_irq::ipi_irq_count,
-    boot::{MetalBootConfig, MetalEarlyBoot, MetalHeapHooks, ShardContext},
+    boot::{
+        MetalBootConfig, MetalEarlyBoot, MetalHeapHooks, MetalSerial, ShardContext, ipi_irq_count,
+    },
     device_irq_vector, metal_oneshot, metal_unbounded_channel, now, set_crash_hook, spawn_local,
     spawn_local_actor, yield_now,
 };
@@ -111,7 +111,7 @@ fn metal_crash_hook(ev: &CrashEvent<'_>) {
     if let Some(sink) = maybe_sink.as_mut() {
         let page = sink.crash_page_index();
         let ok = sink.write_crash_record(&rec);
-        let mut s = Serial16550::new(COM1_PORT);
+        let mut s = MetalSerial::new();
         let _ = writeln!(
             s,
             "[metal-ticker] crash dump persisted to NVMe page {page}: ok={ok}"
@@ -134,12 +134,17 @@ static RODATA_CANARY: [u8; 64] = [0x5A; 64];
 fn trigger_wx_rodata_fault() -> ! {
     let addr = core::hint::black_box(RODATA_CANARY.as_ptr() as usize);
     // SAFETY: Intentional test-only write to a read-only `.rdata` page under
-    // `qemu-exit` to verify hardware `#PF` (`PRESENT WRITE KERNEL`) handling
-    // and persistent NVMe crash-dump recovery.
+    // `qemu-exit` to verify hardware W^X fault handling (`#PF` on x86_64, EL1
+    // Data Abort Permission Fault on aarch64) and NVMe crash-dump recovery.
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::asm!("mov byte ptr [{}], 0", in(reg) addr, options(nostack));
     }
-    panic!("expected W^X #PF on .rdata write did not trap");
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("strb wzr, [{}]", in(reg) addr, options(nostack));
+    }
+    panic!("expected W^X fault on .rdata write did not trap");
 }
 
 fn format_last_crash_json(rec: Option<&CrashDumpRecord>) -> String {
@@ -211,14 +216,14 @@ impl MetalHeapHooks for ShardHeapHooks {
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     #[cfg(feature = "qemu-exit")]
-    // SAFETY: CPL 0 QEMU execution with `isa-debug-exit`.
+    // SAFETY: Privileged QEMU execution (`isa-debug-exit` on x86_64, PSCI `SYSTEM_OFF` on aarch64).
     unsafe {
-        glommio_metal_runtime::boot::panic_to_com1_and_qemu_exit(info, "metal-ticker", 0x11)
+        glommio_metal_runtime::boot::panic_to_serial_and_exit(info, "metal-ticker", 0x11)
     }
     #[cfg(not(feature = "qemu-exit"))]
-    // SAFETY: CPL 0 x86_64 execution with COM1 accessible.
+    // SAFETY: Privileged bare-metal execution with serial console accessible.
     unsafe {
-        glommio_metal_runtime::boot::panic_to_com1_and_halt(info, "metal-ticker")
+        glommio_metal_runtime::boot::panic_to_serial_and_halt(info, "metal-ticker")
     }
 }
 
@@ -535,7 +540,7 @@ pub unsafe extern "efiapi" fn efi_main(
     system_table: *const SystemTable,
 ) -> Status {
     // 1. Exit UEFI Boot Services, parse ACPI (MADT/SRAT/MCFG), and install `shardheap`.
-    // SAFETY: Valid UEFI firmware handoff on x86_64 BSP at CPL 0.
+    // SAFETY: Valid UEFI firmware handoff on the BSP at CPL 0 / EL1.
     let early = unsafe {
         MetalEarlyBoot::enter_uefi(
             image_handle,
@@ -544,7 +549,7 @@ pub unsafe extern "efiapi" fn efi_main(
             MetalBootConfig::default(),
         )
     };
-    let mut serial = Serial16550::new(COM1_PORT);
+    let mut serial = MetalSerial::new();
     let _ = writeln!(serial, "[metal-ticker] entered efi_main");
 
     // 2. Enumerate PCIe ECAM devices before CR3 switch so every 32/64-bit MMIO BAR
@@ -746,7 +751,14 @@ pub unsafe extern "efiapi" fn efi_main(
             online_cores,
             kernel.free_bytes() / (1024 * 1024)
         ),
-        target_desc: format!("x86_64-unknown-uefi (zero-Linux, {online_cores}vCPU, {io_mode})"),
+        target_desc: format!(
+            "{} (zero-Linux, {online_cores}vCPU, {io_mode})",
+            if cfg!(target_arch = "aarch64") {
+                "aarch64-unknown-uefi"
+            } else {
+                "x86_64-unknown-uefi"
+            }
+        ),
     };
     let all_apic_ids = kernel.apic_ids();
     let compute_apic_ids: Vec<u32> = topology
@@ -1058,7 +1070,7 @@ pub unsafe extern "efiapi" fn efi_main(
                             );
                             if !banner_printed {
                                 banner_printed = true;
-                                let mut s = Serial16550::new(COM1_PORT);
+                                let mut s = MetalSerial::new();
                                 let _ = writeln!(
                                     s,
                                     "[metal-ticker] DHCPv4 lease acquired: {cidr} (gw={router:?})"
@@ -1082,7 +1094,7 @@ pub unsafe extern "efiapi" fn efi_main(
                             );
                             if !banner_printed {
                                 banner_printed = true;
-                                let mut s = Serial16550::new(COM1_PORT);
+                                let mut s = MetalSerial::new();
                                 let _ = writeln!(
                                     s,
                                     "[metal-ticker] READY http://{ip_s}:{LISTEN_PORT}/ https://{ip_s}:{TLS_LISTEN_PORT}/ udp://{ip_s}:{UDP_QUOTE_PORT} (cores={online_cores}, compute_shards={compute_shards}, io_mode={io_mode}, net_q={net_queues}, tx_csum={tx_csum_on}, driver={nic_driver}, msix={msix_on}, tls={tls_on}, fallback)"
@@ -1282,7 +1294,7 @@ pub unsafe extern "efiapi" fn efi_main(
 
     #[cfg(feature = "qemu-exit")]
     {
-        let mut s = Serial16550::new(COM1_PORT);
+        let mut s = MetalSerial::new();
         let _ = writeln!(
             s,
             "[metal-ticker] shutdown summary: cores={online_cores}, compute_shards={compute_shards}, ap_shards={distinct_ap_shards}, io_mode={io_mode}, net_q={net_queues}, tx_csum={tx_csum_on}, reports={final_reports}, tls_reqs={final_tls_reqs}, udp_rx={final_udp_rx}, timeouts={final_timeouts}, wdt_pets={final_wdt_pets}, crash_recovered={crash_recovered_flag}, pkts={}/{}, doorbells={final_doorbells}, msix_irqs={final_msix_irqs}, ipi_irqs={}, tx_drops={final_tx_drops}",
