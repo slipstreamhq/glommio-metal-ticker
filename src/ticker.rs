@@ -395,6 +395,8 @@ pub struct CoordinatorState {
     pub stats_records_published: u64,
     /// Total WAL frames persisted to NVMe / virtio-blk.
     pub wal_frames_persisted: u64,
+    /// Total WAL slides recovered from NVMe / virtio-blk on boot.
+    pub wal_frames_recovered: u64,
     /// Minimum aligned watermark across all online partitions.
     pub aligned_watermark_ms: u64,
     /// Dynamic partition / online hardware core count.
@@ -420,6 +422,7 @@ impl CoordinatorState {
             reports_published: 0,
             stats_records_published: 0,
             wal_frames_persisted: 0,
+            wal_frames_recovered: 0,
             aligned_watermark_ms: 0,
             num_partitions,
             partition_apic_ids,
@@ -427,6 +430,47 @@ impl CoordinatorState {
             latest_report: None,
             recent_history: Vec::new(),
         }
+    }
+
+    /// Restores slide sequence counter and recent slide history recovered from
+    /// CRC32C-verified `journal-core` WAL pages on boot.
+    pub fn restore_from_wal(
+        &mut self,
+        recovered_frames: u64,
+        last_seq: u64,
+        mut history: Vec<SlideHistoryEntry>,
+    ) {
+        self.wal_frames_recovered = recovered_frames;
+        self.wal_frames_persisted = recovered_frames;
+        self.reports_published = last_seq;
+        if history.len() > MAX_HISTORY {
+            let drop_n = history.len() - MAX_HISTORY;
+            history.drain(..drop_n);
+        }
+        self.recent_history = history;
+    }
+
+    /// Parses a persisted WAL slide summary string (`"slide=N:leader=SYM:vol=V:total=T"`)
+    /// back into a [`SlideHistoryEntry`] for cold-boot recovery.
+    pub fn parse_wal_slide_summary(summary: &str, window_end_ms: u64) -> Option<SlideHistoryEntry> {
+        let mut leader_ticker: Option<&str> = None;
+        let mut leader_volume: Option<u64> = None;
+        let mut total_volume: Option<u64> = None;
+        for part in summary.split(':') {
+            if let Some(v) = part.strip_prefix("leader=") {
+                leader_ticker = Some(v);
+            } else if let Some(v) = part.strip_prefix("vol=") {
+                leader_volume = v.parse::<u64>().ok();
+            } else if let Some(v) = part.strip_prefix("total=") {
+                total_volume = v.parse::<u64>().ok();
+            }
+        }
+        Some(SlideHistoryEntry {
+            window_end_ms,
+            leader_ticker: String::from(leader_ticker?),
+            leader_volume: leader_volume?,
+            total_volume: total_volume?,
+        })
     }
 
     /// Merges all dynamic partition summaries into a fresh Top-10 report.
@@ -541,7 +585,7 @@ impl CoordinatorState {
         let mut out = String::with_capacity(4096);
         let _ = write!(
             out,
-            "{{\"config\":{{\"window_ms\":{},\"slide_ms\":{},\"partitions\":{},\"shards\":{},\"brokers\":[\"{}\"],\"trades_topic\":\"{}\",\"stats_topic\":\"{}\",\"top_topic\":\"{}\",\"generator_enabled\":true}},\"total_consumed\":{},\"trades_generated\":{},\"reports_published\":{},\"stats_records_published\":{},\"wal_frames_persisted\":{},\"aligned_watermark_ms\":{},\"partitions\":[",
+            "{{\"config\":{{\"window_ms\":{},\"slide_ms\":{},\"partitions\":{},\"shards\":{},\"brokers\":[\"{}\"],\"trades_topic\":\"{}\",\"stats_topic\":\"{}\",\"top_topic\":\"{}\",\"generator_enabled\":true}},\"total_consumed\":{},\"trades_generated\":{},\"reports_published\":{},\"stats_records_published\":{},\"wal_frames_persisted\":{},\"wal_frames_recovered\":{},\"aligned_watermark_ms\":{},\"partitions\":[",
             WINDOW_MS,
             SLIDE_MS,
             self.num_partitions,
@@ -555,6 +599,7 @@ impl CoordinatorState {
             self.reports_published,
             self.stats_records_published,
             self.wal_frames_persisted,
+            self.wal_frames_recovered,
             self.aligned_watermark_ms,
         );
 

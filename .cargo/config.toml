@@ -1,0 +1,20 @@
+# Force pure-Rust constant-time scalar crypto backends on bare-metal / UEFI
+# targets (where Rust disables SSE/AVX in the default codegen ABI so LLVM
+# cannot split 128/256-bit SIMD target_feature intrinsics).
+[target.x86_64-unknown-uefi]
+rustflags = [
+    "--cfg", "aes_force_soft",
+    "--cfg", "chacha20_force_soft",
+    "--cfg", "poly1305_force_soft",
+    "--cfg", "polyval_force_soft",
+    "--cfg", "curve25519_dalek_backend=\"serial\"",
+]
+
+[target.x86_64-unknown-none]
+rustflags = [
+    "--cfg", "aes_force_soft",
+    "--cfg", "chacha20_force_soft",
+    "--cfg", "poly1305_force_soft",
+    "--cfg", "polyval_force_soft",
+    "--cfg", "curve25519_dalek_backend=\"serial\"",
+]

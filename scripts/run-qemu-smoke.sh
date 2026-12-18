@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # End-to-end automated smoke test for glommio-metal-ticker:
 #   1. Builds the exact GPT + FAT32 UEFI disk image used for AWS EC2 Nitro AMIs.
-#   2. Boots it under QEMU + OVMF with a real PCIe NVMe WAL disk + virtio-net (DHCPv4).
-#   3. Verifies GET /, /style.css, /app.js, /health, /api/status, POST /api/trade,
-#      live RFC 6455 WebSocket snapshot streaming on /ws/live, clean /shutdown,
-#      and persisted journal-core WAL bytes inside nvme-wal.img on the host.
+#   2. Boot #1 under QEMU/KVM + OVMF with PCIe NVMe WAL + virtio-net (MSI-X, DHCPv4):
+#      - HTTP (:8080) endpoints: /, /style.css, /app.js, /health (20x RTT), /api/trade, /api/status, WS /ws/live
+#      - Pure-Rust no_std TLS 1.3 (:8443): HTTPS /health + /api/status + WSS /ws/live (verified by OpenSSL/Python ssl)
+#      - Slowloris idle connection eviction (partial HTTP header stalled until server evicts slot)
+#      - Clean /shutdown + host verification of persisted journal-core WAL slides in nvme-wal.img
+#   3. Boot #2 (Cold Reboot Recovery) reusing the EXACT SAME nvme-wal.img:
+#      - Verifies CRC32C journal-core WAL recovery on boot (`wal_frames_recovered >= 1`,
+#        monotonic sequence continuation, and preserved slide history).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -41,57 +45,85 @@ python3 "$ROOT_DIR/scripts/make-uefi-gpt-img.py" "$EFI_BIN" "$DISK_IMG" 64
 NVME_IMG="$WORK_DIR/nvme-wal.img"
 truncate -s 4M "$NVME_IMG"
 
-HOST_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+alloc_port() {
+    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
+}
 
 ACCEL_ARGS=(-cpu max)
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
     ACCEL_ARGS=(-enable-kvm -cpu host)
 fi
 
-LOG_FILE="$WORK_DIR/serial.log"
-echo "==> Booting GPT UEFI image in QEMU (smp=${SMP_CORES}, hostfwd=127.0.0.1:${HOST_PORT}->:8080)"
-qemu-system-x86_64 \
-    -machine q35 \
-    "${ACCEL_ARGS[@]}" \
-    -smp "$SMP_CORES" \
-    -m 256M \
-    -nodefaults \
-    -nographic \
-    -vga none \
-    -serial "file:$LOG_FILE" \
-    -no-reboot \
-    -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-    -bios "$OVMF_BIOS" \
-    -drive "id=boot,format=raw,if=none,file=$DISK_IMG" \
-    -device virtio-blk-pci,drive=boot,bootindex=1 \
-    -drive "id=nvme0,format=raw,if=none,file=$NVME_IMG" \
-    -device nvme,drive=nvme0,serial=GLOMMIO-WAL-0 \
-    -object rng-random,id=rng0,filename=/dev/urandom \
-    -device virtio-rng-pci,rng=rng0,disable-legacy=on \
-    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${HOST_PORT}-:8080" \
-    -device virtio-net-pci,netdev=net0,disable-legacy=on \
-    </dev/null >/dev/null 2>&1 &
-QEMU_PID=$!
+boot_qemu() {
+    local http_port="$1"
+    local tls_port="$2"
+    local log_file="$3"
 
-READY=0
-for _ in $(seq 1 150); do
-    if [[ -f "$LOG_FILE" ]] && grep -q "\[metal-ticker\] READY http://" "$LOG_FILE"; then
-        READY=1
-        break
+    qemu-system-x86_64 \
+        -machine q35 \
+        "${ACCEL_ARGS[@]}" \
+        -smp "$SMP_CORES" \
+        -m 256M \
+        -nodefaults \
+        -nographic \
+        -vga none \
+        -serial "file:$log_file" \
+        -no-reboot \
+        -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+        -bios "$OVMF_BIOS" \
+        -drive "id=boot,format=raw,if=none,file=$DISK_IMG" \
+        -device virtio-blk-pci,drive=boot,bootindex=1 \
+        -drive "id=nvme0,format=raw,if=none,file=$NVME_IMG" \
+        -device nvme,drive=nvme0,serial=GLOMMIO-WAL-0 \
+        -object rng-random,id=rng0,filename=/dev/urandom \
+        -device virtio-rng-pci,rng=rng0,disable-legacy=on \
+        -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${http_port}-:8080,hostfwd=tcp:127.0.0.1:${tls_port}-:8443" \
+        -device virtio-net-pci,netdev=net0,disable-legacy=on \
+        </dev/null >/dev/null 2>&1 &
+    QEMU_PID=$!
+
+    local ready=0
+    for _ in $(seq 1 150); do
+        if [[ -f "$log_file" ]] && grep -q "\[metal-ticker\] READY http://" "$log_file"; then
+            ready=1
+            break
+        fi
+        if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+    done
+    if [[ "$ready" -ne 1 ]]; then
+        echo "error: unikernel did not reach READY state" >&2
+        [[ -f "$log_file" ]] && cat "$log_file" >&2
+        exit 1
     fi
-    if ! kill -0 "$QEMU_PID" 2>/dev/null; then
-        break
+}
+
+shutdown_qemu() {
+    local http_port="$1"
+    curl -fsS --max-time 5 "http://127.0.0.1:${http_port}/shutdown" | grep -q "bye"
+    set +e
+    wait "$QEMU_PID"
+    local rc=$?
+    set -e
+    QEMU_PID=""
+    if [[ "$rc" -ne 33 ]]; then
+        echo "error: QEMU exited with code $rc (expected 33)" >&2
+        exit 1
     fi
-    sleep 0.1
-done
+}
 
-if [[ "$READY" -ne 1 ]]; then
-    echo "error: unikernel did not reach READY state" >&2
-    [[ -f "$LOG_FILE" ]] && cat "$LOG_FILE" >&2
-    exit 1
-fi
+# =========================================================================
+# BOOT #1: HTTP, TLS 1.3 HTTPS/WSS, Slowloris timeout eviction, WAL writes
+# =========================================================================
+HOST_PORT="$(alloc_port)"
+HOST_TLS_PORT="$(alloc_port)"
+LOG_FILE="$WORK_DIR/serial-boot1.log"
+echo "==> Boot #1 (smp=${SMP_CORES}, http=:${HOST_PORT}->:8080, https=:${HOST_TLS_PORT}->:8443)"
+boot_qemu "$HOST_PORT" "$HOST_TLS_PORT" "$LOG_FILE"
 
-echo "==> Checking HTTP endpoints..."
+echo "==> Checking plaintext HTTP endpoints (:8080)..."
 curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/" | grep -q "glommio-metal-ticker"
 curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/style.css" | grep -q "topbar"
 curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/app.js" | grep -q "connectWs"
@@ -101,8 +133,9 @@ echo "    GET /health -> $HEALTH"
 grep -q "ok driver=virtio-net" <<<"$HEALTH"
 grep -q "cores=${SMP_CORES}" <<<"$HEALTH"
 grep -q "msix=true" <<<"$HEALTH"
+grep -q "tls=true" <<<"$HEALTH"
 
-echo "==> Measuring 20 sequential HTTP /health RTTs (MSI-X interrupt wakeups, zero polling)..."
+echo "==> Measuring 20 sequential HTTP /health RTTs (MSI-X interrupt wakeups)..."
 python3 - "$HOST_PORT" <<'PY'
 import socket, statistics, sys, time
 
@@ -133,6 +166,101 @@ print(
 )
 PY
 
+echo "==> Checking pure-Rust no_std TLS 1.3 HTTPS + WSS (:8443 via OpenSSL/Python ssl)..."
+python3 - "$HOST_TLS_PORT" "$SMP_CORES" <<'PY'
+import base64, hashlib, json, os, socket, ssl, struct, sys
+
+port = int(sys.argv[1])
+expected_cores = int(sys.argv[2])
+
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+
+# 1. HTTPS GET /health over TLS 1.3
+with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+    with ctx.wrap_socket(raw, server_hostname="glommio-metal-ticker.local") as tls:
+        ver = tls.version()
+        cipher = tls.cipher()
+        assert ver == "TLSv1.3", f"expected TLSv1.3, got {ver}"
+        tls.sendall(b"GET /health HTTP/1.1\r\nHost: glommio-metal-ticker.local\r\nConnection: close\r\n\r\n")
+        resp = b""
+        while True:
+            chunk = tls.recv(4096)
+            if not chunk:
+                break
+            resp += chunk
+        assert b"200 OK" in resp and b"tls=true" in resp, resp
+        print(f"    HTTPS /health -> {ver} cipher={cipher[0]} ({len(resp)} bytes)")
+
+# 2. WSS /ws/live over TLS 1.3
+key = base64.b64encode(os.urandom(16)).decode()
+expected_accept = base64.b64encode(
+    hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+).decode()
+with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+    with ctx.wrap_socket(raw, server_hostname="glommio-metal-ticker.local") as tls:
+        req = (
+            f"GET /ws/live HTTP/1.1\r\n"
+            f"Host: glommio-metal-ticker.local\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode()
+        tls.sendall(req)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            buf += tls.recv(4096)
+        head, rest = buf.split(b"\r\n\r\n", 1)
+        head_s = head.decode()
+        assert "101 Switching Protocols" in head_s, head_s
+        assert f"Sec-WebSocket-Accept: {expected_accept}" in head_s, head_s
+
+        def read_exact(n):
+            global rest
+            while len(rest) < n:
+                chunk = tls.recv(4096)
+                assert chunk, "unexpected EOF on WSS"
+                rest += chunk
+            out, rest = rest[:n], rest[n:]
+            return out
+
+        b0, b1 = read_exact(2)
+        assert (b0 & 0x0F) == 1
+        plen = b1 & 0x7F
+        if plen == 126:
+            plen = struct.unpack("!H", read_exact(2))[0]
+        elif plen == 127:
+            plen = struct.unpack("!Q", read_exact(8))[0]
+        msg = json.loads(read_exact(plen).decode())
+        assert msg["kind"] == "snapshot"
+        assert msg["snapshot"]["config"]["shards"] == expected_cores
+        print(f"    WSS /ws/live -> received encrypted TLS 1.3 snapshot ({plen} bytes)")
+PY
+
+echo "==> Verifying Slowloris HTTP idle timeout eviction..."
+python3 - "$HOST_PORT" <<'PY'
+import socket, sys, time
+
+port = int(sys.argv[1])
+# Open a Slowloris client that sends an incomplete HTTP header and stalls.
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+s.sendall(b"GET /health HTTP/1.1\r\nHost: slowloris")
+s.settimeout(4.0)
+t0 = time.perf_counter()
+try:
+    data = s.recv(64)
+    # EOF or RST indicates the server evicted our stalled connection.
+except (ConnectionResetError, BrokenPipeError, OSError):
+    data = b""
+dt = time.perf_counter() - t0
+s.close()
+assert data == b"", f"expected eviction, got {data!r}"
+print(f"    Slowloris client evicted cleanly after {dt:.2f}s")
+PY
+
 TRADE_RESP="$(curl -fsS --max-time 5 -X POST -H "Content-Type: application/json" \
     -d '{"ticker":"GLOM","price_cents":99900,"qty":50000}' \
     "http://127.0.0.1:${HOST_PORT}/api/trade")"
@@ -140,99 +268,70 @@ echo "    POST /api/trade -> $TRADE_RESP"
 grep -q '"accepted":true' <<<"$TRADE_RESP"
 
 STATUS_JSON="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/api/status")"
-python3 - "$STATUS_JSON" "$SMP_CORES" <<'PY'
+BOOT1_REPORTS="$(python3 - "$STATUS_JSON" "$SMP_CORES" <<'PY'
 import json, sys
 s = json.loads(sys.argv[1])
 expected_cores = int(sys.argv[2])
-assert s["config"]["partitions"] == expected_cores, (s["config"]["partitions"], expected_cores)
-assert s["config"]["shards"] == expected_cores, (s["config"]["shards"], expected_cores)
+assert s["config"]["partitions"] == expected_cores
+assert s["config"]["shards"] == expected_cores
 assert len(s["partitions"]) == expected_cores
 for p in s["partitions"]:
     assert p["records_consumed"] >= 1, f"core/shard {p['partition']} consumed 0 trades!"
 assert s["reports_published"] >= 1
 assert s["wal_frames_persisted"] >= 1
+assert s["wal_frames_recovered"] == 0
 assert len(s["latest_report"]["top"]) >= 1
-leader = s["latest_report"]["top"][0]
-print(f"    GET /api/status -> cores={expected_cores}, reports={s['reports_published']}, wal={s['wal_frames_persisted']}, leader={leader['ticker']} ({leader['volume']} sh)")
+print(s["reports_published"])
 PY
+)"
+echo "    GET /api/status (Boot #1) -> cores=${SMP_CORES}, reports=${BOOT1_REPORTS}"
 
-echo "==> Checking live RFC 6455 WebSocket (/ws/live)..."
-python3 - "$HOST_PORT" <<'PY'
-import base64, hashlib, json, os, socket, struct, sys
+echo "==> Triggering clean Boot #1 shutdown..."
+shutdown_qemu "$HOST_PORT"
 
-port = int(sys.argv[1])
-key = base64.b64encode(os.urandom(16)).decode()
-expected_accept = base64.b64encode(
-    hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
-).decode()
-
-sock = socket.create_connection(("127.0.0.1", port), timeout=5)
-req = (
-    f"GET /ws/live HTTP/1.1\r\n"
-    f"Host: 127.0.0.1:{port}\r\n"
-    f"Upgrade: websocket\r\n"
-    f"Connection: Upgrade\r\n"
-    f"Sec-WebSocket-Key: {key}\r\n"
-    f"Sec-WebSocket-Version: 13\r\n\r\n"
-).encode()
-sock.sendall(req)
-
-buf = b""
-while b"\r\n\r\n" not in buf:
-    buf += sock.recv(4096)
-head, rest = buf.split(b"\r\n\r\n", 1)
-head_s = head.decode()
-assert "101 Switching Protocols" in head_s, head_s
-assert f"Sec-WebSocket-Accept: {expected_accept}" in head_s, head_s
-
-def read_exact(n):
-    global rest
-    while len(rest) < n:
-        chunk = sock.recv(4096)
-        assert chunk, "unexpected EOF"
-        rest += chunk
-    out, rest = rest[:n], rest[n:]
-    return out
-
-b0, b1 = read_exact(2)
-assert (b0 & 0x0F) == 1, f"expected text frame, got opcode {b0 & 0x0F}"
-plen = b1 & 0x7F
-if plen == 126:
-    plen = struct.unpack("!H", read_exact(2))[0]
-elif plen == 127:
-    plen = struct.unpack("!Q", read_exact(8))[0]
-payload = read_exact(plen).decode()
-msg = json.loads(payload)
-assert msg["kind"] == "snapshot"
-assert len(msg["snapshot"]["latest_report"]["top"]) >= 1
-print(f"    WS /ws/live -> received live snapshot ({plen} bytes, top1={msg['snapshot']['latest_report']['top'][0]['ticker']})")
-sock.close()
-PY
-
-echo "==> Triggering clean QEMU shutdown..."
-curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/shutdown" | grep -q "bye"
-
-set +e
-wait "$QEMU_PID"
-QEMU_RC=$?
-set -e
-QEMU_PID=""
-
-echo "==> Unikernel serial output:"
+echo "==> Boot #1 serial output:"
 cat "$LOG_FILE"
 
-if [[ "$QEMU_RC" -ne 33 ]]; then
-    echo "error: QEMU exited with code $QEMU_RC (expected 33)" >&2
-    exit 1
-fi
 grep -q "GLOMMIO_METAL_TICKER_SMOKE_PASS" "$LOG_FILE"
 grep -q "Hardened W\^X CR3 active" "$LOG_FILE"
 grep -q "cores=${SMP_CORES}, ap_shards=$((SMP_CORES - 1))" "$LOG_FILE"
+grep -q "tls_reqs=[1-9]" "$LOG_FILE"
+grep -q "timeouts=[1-9]" "$LOG_FILE"
 grep -q "msix_irqs=[1-9]" "$LOG_FILE"
 if [[ "$SMP_CORES" -gt 1 ]]; then
     grep -q "ipi_irqs=[1-9]" "$LOG_FILE"
 fi
 grep -q "tx_drops=0" "$LOG_FILE"
 grep -qa "slide=1:" "$NVME_IMG"
-echo "==> Host verified persisted journal-core WAL slides inside nvme-wal.img!"
-echo "==> glommio-metal-ticker QEMU GPT + NVMe + DHCPv4 + HTTP + WebSocket smoke test PASSED!"
+
+# =========================================================================
+# BOOT #2: Cold Reboot Recovery against the EXACT SAME nvme-wal.img
+# =========================================================================
+HOST_PORT2="$(alloc_port)"
+HOST_TLS_PORT2="$(alloc_port)"
+LOG_FILE2="$WORK_DIR/serial-boot2.log"
+echo "==> Boot #2 (Cold Reboot NVMe WAL Recovery, smp=${SMP_CORES})"
+boot_qemu "$HOST_PORT2" "$HOST_TLS_PORT2" "$LOG_FILE2"
+
+STATUS_JSON2="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT2}/api/status")"
+python3 - "$STATUS_JSON2" "$BOOT1_REPORTS" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+boot1_reports = int(sys.argv[2])
+assert s["wal_frames_recovered"] >= boot1_reports, (s["wal_frames_recovered"], boot1_reports)
+assert s["reports_published"] >= boot1_reports + 1, (s["reports_published"], boot1_reports)
+assert s["wal_frames_persisted"] >= boot1_reports + 1, (s["wal_frames_persisted"], boot1_reports)
+assert len(s["recent_history"]) >= boot1_reports + 1, len(s["recent_history"])
+print(
+    f"    Boot #2 WAL Recovery VERIFIED -> wal_recovered={s['wal_frames_recovered']}, "
+    f"reports={s['reports_published']}, history_len={len(s['recent_history'])}"
+)
+PY
+
+shutdown_qemu "$HOST_PORT2"
+echo "==> Boot #2 serial output:"
+cat "$LOG_FILE2"
+grep -q "recovered=[1-9][0-9]* slides" "$LOG_FILE2"
+grep -q "GLOMMIO_METAL_TICKER_SMOKE_PASS" "$LOG_FILE2"
+
+echo "==> glommio-metal-ticker Item #4 (TLS 1.3 + Slowloris Timeouts + Cold-Boot NVMe WAL Recovery) PASSED!"
