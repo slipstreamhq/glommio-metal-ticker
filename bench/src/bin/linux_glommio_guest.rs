@@ -107,7 +107,7 @@ async fn run_wal_bench(
     qd: usize,
 ) -> String {
     let pages = pages.clamp(1, 512);
-    let qd = qd.clamp(1, 32);
+    let qd = qd.clamp(1, 128);
 
     // Lazily open /dev/nvme0n1 with O_DIRECT on Core 0.
     let file = if let Some(existing) = wal_file.borrow().clone() {

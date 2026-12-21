@@ -152,12 +152,12 @@ fn read_http_response(stream: &mut impl std::io::Read, buf: &mut Vec<u8>) -> std
     Ok(!server_closed)
 }
 
-fn bench_http(port: u16, conc: usize, total_reqs: usize, keep_alive: bool) -> Stats {
-    let addr = format!("127.0.0.1:{port}");
+fn bench_http(host: &str, port: u16, conc: usize, total_reqs: usize, keep_alive: bool) -> Stats {
+    let addr = format!("{host}:{port}");
     let req = if keep_alive {
-        format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n")
+        format!("GET /health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: keep-alive\r\n\r\n")
     } else {
-        format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+        format!("GET /health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n")
     };
     let req_bytes = Arc::new(req.into_bytes());
     let per_worker = total_reqs / conc.max(1);
@@ -239,9 +239,9 @@ fn build_tls_client_cfg() -> Arc<ClientConfig> {
     )
 }
 
-fn bench_tls_handshakes(port: u16, count: usize) -> Stats {
+fn bench_tls_handshakes(host: &str, port: u16, count: usize) -> Stats {
     let cfg = build_tls_client_cfg();
-    let addr = format!("127.0.0.1:{port}");
+    let addr = format!("{host}:{port}");
     let req =
         "GET /health HTTP/1.1\r\nHost: glommio-metal-ticker.local\r\nConnection: close\r\n\r\n";
     let mut lats = Vec::with_capacity(count);
@@ -263,9 +263,9 @@ fn bench_tls_handshakes(port: u16, count: usize) -> Stats {
     summarize(lats, t0.elapsed(), 0)
 }
 
-fn bench_tls_keepalive(port: u16, count: usize) -> Stats {
+fn bench_tls_keepalive(host: &str, port: u16, count: usize) -> Stats {
     let cfg = build_tls_client_cfg();
-    let addr = format!("127.0.0.1:{port}");
+    let addr = format!("{host}:{port}");
     let req = "GET /health HTTP/1.1\r\nHost: glommio-metal-ticker.local\r\nConnection: keep-alive\r\n\r\n";
     let mut lats = Vec::with_capacity(count);
     let mut buf = Vec::with_capacity(4096);
@@ -302,15 +302,15 @@ fn bench_tls_keepalive(port: u16, count: usize) -> Stats {
     summarize(lats, t0.elapsed(), reconnects)
 }
 
-fn bench_udp(port: u16, conc: usize, total_reqs: usize) -> Stats {
-    let addr = format!("127.0.0.1:{port}");
+fn bench_udp(host: &str, port: u16, conc: usize, total_reqs: usize) -> Stats {
+    let addr = format!("{host}:{port}");
     let per_worker = total_reqs / conc.max(1);
     let t0 = Instant::now();
     let mut threads = Vec::with_capacity(conc);
     for _ in 0..conc {
         let addr = addr.clone();
         threads.push(thread::spawn(move || {
-            let sock = UdpSocket::bind("127.0.0.1:0").expect("udp bind");
+            let sock = UdpSocket::bind("0.0.0.0:0").expect("udp bind");
             sock.connect(&addr).expect("udp connect");
             sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut buf = [0u8; 2048];
@@ -332,11 +332,11 @@ fn bench_udp(port: u16, conc: usize, total_reqs: usize) -> Stats {
     summarize(all, t0.elapsed(), 0)
 }
 
-fn http_get_body(port: u16, path: &str) -> String {
-    let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).expect("wal bench connect");
+fn http_get_body(host: &str, port: u16, path: &str) -> String {
+    let mut s = TcpStream::connect(format!("{host}:{port}")).expect("wal bench connect");
     let _ = s.set_nodelay(true);
     let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
     s.write_all(req.as_bytes()).expect("wal bench write");
     let mut buf = Vec::with_capacity(4096);
     let _ = read_http_response(&mut s, &mut buf).expect("wal bench read");
@@ -354,42 +354,47 @@ fn print_row(name: &str, s: &Stats) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
-        eprintln!("usage: loadgen <label> <http_port> <tls_port> <udp_port>");
+        eprintln!("usage: loadgen <label> <http_port> <tls_port> <udp_port> [host_ip]");
         std::process::exit(2);
     }
     let label = &args[1];
     let http_port: u16 = args[2].parse().expect("http_port");
     let tls_port: u16 = args[3].parse().expect("tls_port");
     let udp_port: u16 = args[4].parse().expect("udp_port");
+    let host = args.get(5).map_or("127.0.0.1", String::as_str);
 
     println!("=== KVM Benchmark: {label} ===");
     // Warmup
-    let _ = bench_http(http_port, 1, 50, true);
-    let _ = bench_udp(udp_port, 1, 50);
+    let _ = bench_http(host, http_port, 1, 50, true);
+    let _ = bench_udp(host, udp_port, 1, 50);
 
-    let h_close_1 = bench_http(http_port, 1, 1000, false);
+    let h_close_1 = bench_http(host, http_port, 1, 1000, false);
     print_row("http_close_c1", &h_close_1);
-    let h_close_4 = bench_http(http_port, 4, 2000, false);
+    let h_close_4 = bench_http(host, http_port, 4, 2000, false);
     print_row("http_close_c4", &h_close_4);
-    let h_ka_1 = bench_http(http_port, 1, 4000, true);
+    let h_ka_1 = bench_http(host, http_port, 1, 4000, true);
     print_row("http_keepalive_c1", &h_ka_1);
-    let h_ka_4 = bench_http(http_port, 4, 8000, true);
+    let h_ka_4 = bench_http(host, http_port, 4, 8000, true);
     print_row("http_keepalive_c4", &h_ka_4);
-    let h_ka_16 = bench_http(http_port, 16, 8000, true);
+    let h_ka_16 = bench_http(host, http_port, 16, 8000, true);
     print_row("http_keepalive_c16", &h_ka_16);
 
-    let tls_hs = bench_tls_handshakes(tls_port, 40);
+    let tls_hs = bench_tls_handshakes(host, tls_port, 40);
     print_row("tls13_handshake_c1", &tls_hs);
-    let tls_ka = bench_tls_keepalive(tls_port, 400);
+    let tls_ka = bench_tls_keepalive(host, tls_port, 400);
     print_row("tls13_keepalive_c1", &tls_ka);
 
-    let u_seq = bench_udp(udp_port, 1, 3000);
+    let u_seq = bench_udp(host, udp_port, 1, 3000);
     print_row("udp_ping_c1", &u_seq);
-    let u_c4 = bench_udp(udp_port, 4, 8000);
+    let u_c4 = bench_udp(host, udp_port, 4, 8000);
     print_row("udp_ping_c4", &u_c4);
 
-    let wal_qd1 = http_get_body(http_port, "/bench/wal?pages=128&qd=1");
+    let wal_qd1 = http_get_body(host, http_port, "/bench/wal?pages=128&qd=1");
     println!("wal_nvme_qd1           | {wal_qd1}");
-    let wal_qd32 = http_get_body(http_port, "/bench/wal?pages=256&qd=32");
+    let wal_qd32 = http_get_body(host, http_port, "/bench/wal?pages=256&qd=32");
     println!("wal_nvme_qd32          | {wal_qd32}");
+    let wal_qd32_fua = http_get_body(host, http_port, "/bench/wal?pages=256&qd=32&mode=fua");
+    println!("wal_nvme_qd32_fua      | {wal_qd32_fua}");
+    let wal_qd64 = http_get_body(host, http_port, "/bench/wal?pages=256&qd=64");
+    println!("wal_nvme_qd64          | {wal_qd64}");
 }

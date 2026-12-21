@@ -364,6 +364,7 @@ struct ConnSlot {
     tls: Option<MetalTlsSession>,
     mode: ConnMode,
     was_active: bool,
+    pending_recycle: bool,
     last_activity_ms: u64,
     rx_buf: BytesMut,
     tx_buf: Vec<u8>,
@@ -375,6 +376,7 @@ impl ConnSlot {
         self.tls = None;
         self.mode = ConnMode::HttpRead;
         self.was_active = false;
+        self.pending_recycle = false;
         self.last_activity_ms = 0;
         self.rx_buf.clear();
         self.tx_buf.clear();
@@ -412,20 +414,34 @@ impl HttpWsServer {
         timeouts: ConnTimeoutConfig,
         static_telemetry: StaticTelemetry,
     ) -> Self {
-        let total = NUM_HTTP_SLOTS
-            + if tls_config.is_some() {
-                NUM_TLS_SLOTS
-            } else {
-                0
-            };
-        let mut slots = Vec::with_capacity(total);
-        for _ in 0..NUM_HTTP_SLOTS {
+        Self::with_slot_counts(
+            sockets,
+            tls_config,
+            timeouts,
+            static_telemetry,
+            NUM_HTTP_SLOTS,
+            NUM_TLS_SLOTS,
+        )
+    }
+
+    /// Allocates custom `http_slots` plaintext TCP slots on [`LISTEN_PORT`] and
+    /// `tls_slots` TLS 1.3 slots on [`TLS_LISTEN_PORT`] (total must be `<= 64`).
+    pub fn with_slot_counts(
+        sockets: &mut SocketSet<'_>,
+        tls_config: Option<Arc<ServerConfig>>,
+        timeouts: ConnTimeoutConfig,
+        static_telemetry: StaticTelemetry,
+        http_slots: usize,
+        tls_slots: usize,
+    ) -> Self {
+        let active_tls_slots = if tls_config.is_some() { tls_slots } else { 0 };
+        assert!(http_slots + active_tls_slots <= 64);
+        let mut slots = Vec::with_capacity(http_slots + active_tls_slots);
+        for _ in 0..http_slots {
             slots.push(Self::alloc_slot(sockets, LISTEN_PORT, false));
         }
-        if tls_config.is_some() {
-            for _ in 0..NUM_TLS_SLOTS {
-                slots.push(Self::alloc_slot(sockets, TLS_LISTEN_PORT, true));
-            }
+        for _ in 0..active_tls_slots {
+            slots.push(Self::alloc_slot(sockets, TLS_LISTEN_PORT, true));
         }
         let health_prefix = build_health_static_prefix(&static_telemetry);
         let health_mid = build_health_mid_static(&static_telemetry);
@@ -462,6 +478,7 @@ impl HttpWsServer {
             tls: None,
             mode: ConnMode::HttpRead,
             was_active: false,
+            pending_recycle: false,
             last_activity_ms: 0,
             rx_buf: BytesMut::with_capacity(1024),
             tx_buf: Vec::with_capacity(1024),
@@ -533,7 +550,7 @@ impl HttpWsServer {
         latest_ws_event_json: &str,
         live_telemetry: &LiveTelemetry<'_>,
         last_crash_json: &str,
-        #[cfg(feature = "qemu-exit")] wal_bench: &mut impl FnMut(usize, usize) -> String,
+        #[cfg(feature = "qemu-exit")] wal_bench: &mut impl FnMut(usize, usize, bool) -> String,
     ) -> HttpTickEffects {
         let mut effects = HttpTickEffects::default();
 
@@ -566,7 +583,15 @@ impl HttpWsServer {
             let sock = sockets.get_mut::<tcp::Socket<'_>>(slot.handle);
 
             // Re-arm closed or aborted sockets for fresh incoming connections.
+            // When a connection enters `TimeWait` during `poll_ingress()`, defer
+            // recycling by one tick so `flush_egress()` transmits the final TCP
+            // ACK for the peer's FIN before `sock.listen()` resets socket state.
             if !sock.is_open() {
+                if sock.state() == TcpState::TimeWait && !slot.pending_recycle {
+                    slot.pending_recycle = true;
+                    effects.has_pending_work = true;
+                    continue;
+                }
                 if slot.mode == ConnMode::WebSocket {
                     self.ws_clients = self.ws_clients.saturating_sub(1);
                 }
@@ -926,7 +951,7 @@ fn handle_http_request(
     ws_clients: usize,
     body_scratch: &mut String,
     last_crash_json: &str,
-    #[cfg(feature = "qemu-exit")] wal_bench: &mut impl FnMut(usize, usize) -> String,
+    #[cfg(feature = "qemu-exit")] wal_bench: &mut impl FnMut(usize, usize, bool) -> String,
     effects: &mut HttpTickEffects,
 ) {
     let mut lines = req_head.split("\r\n");
@@ -1106,7 +1131,8 @@ fn handle_http_request(
         ("GET", "/bench/wal") => {
             let pages = parse_query_usize(raw_path, "pages", 128);
             let qd = parse_query_usize(raw_path, "qd", 1);
-            let json = wal_bench(pages, qd);
+            let use_fua = raw_path.contains("mode=fua");
+            let json = wal_bench(pages, qd, use_fua);
             queue_http_response(
                 slot,
                 "200 OK",

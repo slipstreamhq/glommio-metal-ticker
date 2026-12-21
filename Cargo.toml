@@ -17,7 +17,7 @@ qemu-exit = []
 [dependencies]
 actor-core = { version = "0.2.2", default-features = false }
 bytes = { version = "1", default-features = false }
-glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "721f9a4", features = ["metal-net", "tls"] }
+glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "ea21560", features = ["metal-net", "tls"] }
 glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "4df4c4e", default-features = false, features = ["alloc"] }
 glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "aec96f0" }
 glommio-metal-shardheap = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "4df4c4e" }

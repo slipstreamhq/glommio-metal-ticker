@@ -33,10 +33,11 @@ use core::{
 
 use actor_core::{Actor, ActorContext, ExitReason, LocalReplyTo};
 use glommio_metal_drivers::{
-    ConnTimeoutConfig, CrashDumpRecord, EcamRegion, IoTopologyPolicy, IpChange, MetalBlockDevice,
-    MetalDevices, MetalNetPool, MetalNetWorkerSpec, MetalTimeProvider, MetalUdpSocket,
-    NetStackConfig, NvmeCrashSink, ProbeConfig, build_tls13_server_config, collect_pci_mmio_ranges,
-    generate_self_signed_ed25519, read_crash_sector, seed_metal_rng,
+    ConnTimeoutConfig, CrashDumpRecord, DEFAULT_NVME_DMA_PAGES, EcamRegion, IoTopologyPolicy,
+    IpChange, MetalBlockDevice, MetalDevices, MetalNetPool, MetalNetWorkerSpec, MetalTimeProvider,
+    MetalUdpSocket, NetStackConfig, NvmeCrashSink, ProbeConfig, build_tls13_server_config,
+    collect_pci_mmio_ranges, generate_self_signed_ed25519, read_crash_sector, rustls::ServerConfig,
+    seed_metal_rng,
 };
 use glommio_metal_hal::{
     DirectMapFrameProvider,
@@ -382,28 +383,33 @@ impl WalStore {
     }
 
     #[cfg(feature = "qemu-exit")]
-    fn bench_durable_wal(&mut self, pages: usize, qd: usize) -> String {
+    fn bench_durable_wal(&mut self, pages: usize, qd: usize, use_fua: bool) -> String {
         let Some(dev) = &mut self.disk else {
             return String::from("{\"error\":\"no WAL disk\"}\n");
         };
         let pages = pages.clamp(1, 512);
-        let qd = qd.clamp(1, 32);
+        let qd = qd.clamp(1, 128);
         let total_pages = Self::wal_page_limit(dev);
         if total_pages <= 32 {
             return String::from("{\"error\":\"disk too small\"}\n");
         }
         let usable = (total_pages - 16).min(512);
         let effective_qd = if dev.is_nvme() { qd } else { 1 };
-        let mut frames: Vec<Vec<u8>> = (0..qd).map(|_| Vec::with_capacity(144)).collect();
         let mut payload_buf = String::with_capacity(64);
         let t0_ns = now().as_nanos();
-        let mut written = 0usize;
-        while written < pages {
-            let batch = (pages - written).min(qd);
-            for (slot, frame) in frames.iter_mut().take(batch).enumerate() {
-                let idx = written + slot;
+        let engine = if use_fua && dev.is_nvme() {
+            "glommio-metal-nvme-fua"
+        } else {
+            "glommio-metal-nvme"
+        };
+
+        if use_fua && qd > 1 {
+            // Rolling continuous FUA pipeline across all `pages`: never drains
+            // the NVMe queue to empty between batches.
+            let mut all_frames: Vec<Vec<u8>> =
+                (0..pages).map(|_| Vec::with_capacity(144)).collect();
+            for (idx, frame) in all_frames.iter_mut().enumerate() {
                 let seq = (idx + 1) as u64;
-                frame.clear();
                 frame.extend_from_slice(&encode_segment_header());
                 payload_buf.clear();
                 let _ = write!(payload_buf, "slide={seq}:GLOM=10000:NVDA=9000:AAPL=8000");
@@ -416,28 +422,58 @@ impl WalStore {
                     frame,
                 );
             }
-            if batch == 1 {
-                let page_idx = 16 + ((written as u64) % usable);
-                if dev.write_page_and_flush(page_idx, &frames[0]).is_err() {
-                    return String::from("{\"error\":\"nvme write failed\"}\n");
-                }
-            } else {
-                let mut refs: [(u64, &[u8]); 32] = [(0, &[]); 32];
-                for (slot, frame) in frames.iter().take(batch).enumerate() {
-                    let page_idx = 16 + (((written + slot) as u64) % usable);
-                    refs[slot] = (page_idx, frame.as_slice());
-                }
-                if dev.write_pages_and_flush(&refs[..batch]).is_err() {
-                    return String::from("{\"error\":\"nvme batch write failed\"}\n");
-                }
+            let refs: Vec<(u64, &[u8])> = all_frames
+                .iter()
+                .enumerate()
+                .map(|(idx, frame)| (16 + ((idx as u64) % usable), frame.as_slice()))
+                .collect();
+            if dev.write_pages_pipelined_fua(&refs, qd).is_err() {
+                return String::from("{\"error\":\"nvme pipelined fua failed\"}\n");
             }
-            written += batch;
+        } else {
+            let mut frames: Vec<Vec<u8>> = (0..qd).map(|_| Vec::with_capacity(144)).collect();
+            let mut written = 0usize;
+            while written < pages {
+                let batch = (pages - written).min(qd);
+                for (slot, frame) in frames.iter_mut().take(batch).enumerate() {
+                    let idx = written + slot;
+                    let seq = (idx + 1) as u64;
+                    frame.clear();
+                    frame.extend_from_slice(&encode_segment_header());
+                    payload_buf.clear();
+                    let _ = write!(payload_buf, "slide={seq}:GLOM=10000:NVDA=9000:AAPL=8000");
+                    let _ = encode_event_frame(
+                        "metal-ticker",
+                        seq,
+                        seq * 1_000_000,
+                        payload_buf.as_bytes(),
+                        DEFAULT_MAX_FRAME_BYTES,
+                        frame,
+                    );
+                }
+                if batch == 1 {
+                    let page_idx = 16 + ((written as u64) % usable);
+                    if dev.write_page_and_flush(page_idx, &frames[0]).is_err() {
+                        return String::from("{\"error\":\"nvme write failed\"}\n");
+                    }
+                } else {
+                    let mut refs: [(u64, &[u8]); 128] = [(0, &[]); 128];
+                    for (slot, frame) in frames.iter().take(batch).enumerate() {
+                        let page_idx = 16 + (((written + slot) as u64) % usable);
+                        refs[slot] = (page_idx, frame.as_slice());
+                    }
+                    if dev.write_pages_and_flush(&refs[..batch]).is_err() {
+                        return String::from("{\"error\":\"nvme batch write failed\"}\n");
+                    }
+                }
+                written += batch;
+            }
         }
         let elapsed_us = now().as_nanos().saturating_sub(t0_ns).div_ceil(1000).max(1);
         let iops = (pages as u64).saturating_mul(1_000_000) / elapsed_us;
         let avg_us = elapsed_us / (pages as u64);
         format!(
-            "{{\"engine\":\"glommio-metal-nvme\",\"pages\":{pages},\"qd\":{qd},\"effective_qd\":{effective_qd},\"elapsed_us\":{elapsed_us},\"iops\":{iops},\"avg_us\":{avg_us}}}\n"
+            "{{\"engine\":\"{engine}\",\"pages\":{pages},\"qd\":{qd},\"effective_qd\":{effective_qd},\"elapsed_us\":{elapsed_us},\"iops\":{iops},\"avg_us\":{avg_us}}}\n"
         )
     }
 }
@@ -480,20 +516,57 @@ enum ShardCmd {
     Stop,
 }
 
+struct RssWorkerStats {
+    rx_packets: AtomicU64,
+    tx_packets: AtomicU64,
+    doorbells: AtomicU64,
+    msix_irqs: AtomicU64,
+    tx_drops: AtomicU64,
+    tls_reqs: AtomicU64,
+    udp_rx: AtomicU64,
+    timeouts: AtomicU64,
+}
+
+impl RssWorkerStats {
+    fn new() -> Self {
+        Self {
+            rx_packets: AtomicU64::new(0),
+            tx_packets: AtomicU64::new(0),
+            doorbells: AtomicU64::new(0),
+            msix_irqs: AtomicU64::new(0),
+            tx_drops: AtomicU64::new(0),
+            tls_reqs: AtomicU64::new(0),
+            udp_rx: AtomicU64::new(0),
+            timeouts: AtomicU64::new(0),
+        }
+    }
+}
+
 struct TickerShared {
     dedicated_io_core: bool,
     io_mode: &'static str,
+    compute_shards: usize,
+    timeouts: ConnTimeoutConfig,
+    static_telemetry: StaticTelemetry,
+    tls_config: Arc<ServerConfig>,
+    last_crash_json: String,
     stop_rss_workers: AtomicBool,
+    shutdown_requested: AtomicBool,
     ap_rxs: Vec<MetalTakeCell<MetalReceiver<ShardCmd>>>,
     ap_net_workers: Vec<MetalTakeCell<MetalNetWorkerSpec>>,
+    ap_wal_devs: Vec<MetalTakeCell<MetalBlockDevice>>,
+    rss_stats: Vec<RssWorkerStats>,
     ap_shard_ptrs: Vec<AtomicUsize>,
 }
 
-/// Per-core secondary RSS network task running lock-free on AP cores `1..Q`
-/// whenever multi-queue RSS hardware (`mq-per-core` / `poll-mode`) is active.
+/// Per-core secondary RSS network task running lock-free HTTP/1.1 `:8080`,
+/// TLS 1.3 `:8443`, and zero-copy UDP `:9000` on AP cores `1..Q` whenever
+/// multi-queue RSS hardware (`mq-per-core` / `poll-mode`) is active.
 async fn rss_net_worker_task(
     shard_idx: usize,
+    ap_slot: usize,
     spec: MetalNetWorkerSpec,
+    wal_dev: Option<MetalBlockDevice>,
     shared: Arc<TickerShared>,
 ) {
     let mut stack = spec.into_stack();
@@ -503,13 +576,55 @@ async fn rss_net_worker_task(
     let io_mode = shared.io_mode;
     let mut udp = MetalUdpSocket::bind(stack.sockets_mut(), UDP_QUOTE_PORT, 64, 64)
         .expect("bind AP RSS UDP :9000");
+    let mut server = HttpWsServer::with_slot_counts(
+        stack.sockets_mut(),
+        Some(Arc::clone(&shared.tls_config)),
+        shared.timeouts,
+        shared.static_telemetry,
+        16,
+        4,
+    );
+    #[cfg(feature = "qemu-exit")]
+    let mut local_wal = WalStore {
+        disk: wal_dev,
+        next_page: 0,
+        last_write_us: 0,
+        max_write_us: 0,
+    };
+    #[cfg(not(feature = "qemu-exit"))]
+    let _ = wal_dev;
+
     let pong_bytes =
         format!("PONG core={shard_idx} driver={driver} io_mode={io_mode} tx_csum={tx_csum}\n")
             .into_bytes();
     let mut replies: Vec<(smoltcp::wire::IpEndpoint, Option<String>)> = Vec::with_capacity(32);
+    let mut leased_ip_str = stack
+        .leased_ip()
+        .map(|c| format!("{}", c.address()))
+        .unwrap_or_else(|| String::from("pending"));
+    let empty_snap =
+        format!("{{\"core\":{shard_idx},\"queue\":{queue_index},\"io_mode\":\"{io_mode}\"}}\n");
 
     while !shared.stop_rss_workers.load(Ordering::Acquire) {
-        let polled = stack.poll();
+        let rx_before = stack.rx_packets();
+        let polled = stack.poll_ingress();
+        let rx_delta = stack.rx_packets().saturating_sub(rx_before);
+        let uptime_ms = polled.uptime_ms;
+        let wall_ms = BASE_EPOCH_MS.saturating_add(uptime_ms);
+
+        if let Some(change) = polled.ip_change {
+            match change {
+                IpChange::DhcpConfigured { cidr, .. } | IpChange::StaticFallback { cidr, .. } => {
+                    leased_ip_str.clear();
+                    let _ = write!(leased_ip_str, "{}", cidr.address());
+                }
+                IpChange::DhcpDeconfigured => {
+                    leased_ip_str.clear();
+                    leased_ip_str.push_str("pending");
+                }
+            }
+        }
+
         let rx_pkts = stack.rx_packets();
         replies.clear();
         while let Some((ep, resp)) = udp.try_recv_in_place(stack.sockets_mut(), |data, ep| {
@@ -527,7 +642,8 @@ async fn rss_net_worker_task(
         }) {
             replies.push((ep, resp));
         }
-        let had_udp = !replies.is_empty();
+        let udp_rx_delta = replies.len() as u64;
+        let had_udp = udp_rx_delta > 0;
         for (ep, reply) in replies.drain(..) {
             match reply {
                 None => {
@@ -538,17 +654,69 @@ async fn rss_net_worker_task(
                 }
             }
         }
-        let (_, flush_changed) = stack.flush();
+
+        let live = LiveTelemetry {
+            ip: &leased_ip_str,
+            uptime_ms,
+            rx_packets: stack.rx_packets(),
+            tx_packets: stack.tx_packets(),
+            doorbell_rings: stack.doorbell_rings(),
+            irq_count: stack.irq_count(),
+            ipi_irqs: ipi_irq_count(),
+            tx_drops: stack.tx_drops(),
+            udp_rx: udp.rx_datagrams(),
+            udp_tx: udp.tx_datagrams(),
+            wdt_pets: 0,
+            reports_published: 1,
+            wal_frames_persisted: 1,
+            wal_frames_recovered: 0,
+            wal_last_write_us: 0,
+            wal_max_write_us: 0,
+            trades_total: 0,
+        };
+        let scan_listeners = rx_delta > udp_rx_delta;
+        let fx = server.poll(
+            stack.sockets_mut(),
+            wall_ms,
+            scan_listeners,
+            shared.compute_shards,
+            &empty_snap,
+            &empty_snap,
+            &live,
+            &shared.last_crash_json,
+            #[cfg(feature = "qemu-exit")]
+            &mut |pages, qd, use_fua| local_wal.bench_durable_wal(pages, qd, use_fua),
+        );
+        if fx.shutdown_requested {
+            shared.shutdown_requested.store(true, Ordering::Release);
+        }
+
+        let (_, flush_changed) = stack.flush_egress();
         if stack.has_rx_pending()
             || polled.socket_changed
             || flush_changed
             || had_udp
+            || fx.has_pending_work
             || polled.ip_change.is_some()
         {
             yield_now().await;
         } else {
-            stack.wait_for_activity(Duration::from_millis(20)).await;
+            stack.wait_for_activity(Duration::from_millis(5)).await;
         }
+    }
+
+    if let Some(st) = shared.rss_stats.get(ap_slot) {
+        st.rx_packets.store(stack.rx_packets(), Ordering::Release);
+        st.tx_packets.store(stack.tx_packets(), Ordering::Release);
+        st.doorbells
+            .store(stack.doorbell_rings(), Ordering::Release);
+        st.msix_irqs.store(stack.irq_count(), Ordering::Release);
+        st.tx_drops.store(stack.tx_drops(), Ordering::Release);
+        st.tls_reqs
+            .store(server.tls_requests_served(), Ordering::Release);
+        st.udp_rx.store(udp.rx_datagrams(), Ordering::Release);
+        st.timeouts
+            .store(server.timed_out_connections(), Ordering::Release);
     }
 }
 
@@ -567,11 +735,20 @@ async fn ap_shard_main(ctx: ShardContext, shared: Arc<TickerShared>) {
         });
     shared.ap_shard_ptrs[ap_slot].store(ctx.alloc_shard_ptr(), Ordering::Release);
 
+    let wal_dev = shared.ap_wal_devs.get(ap_slot).and_then(|c| c.take());
     let rss_task = shared
         .ap_net_workers
         .get(ap_slot)
         .and_then(|cell| cell.take())
-        .map(|spec| spawn_local(rss_net_worker_task(shard_idx, spec, Arc::clone(&shared))));
+        .map(|spec| {
+            spawn_local(rss_net_worker_task(
+                shard_idx,
+                ap_slot,
+                spec,
+                wal_dev,
+                Arc::clone(&shared),
+            ))
+        });
 
     let mut rx = shared.ap_rxs[ap_slot]
         .take()
@@ -833,8 +1010,12 @@ pub unsafe extern "efiapi" fn efi_main(
         udp_port: UDP_QUOTE_PORT,
         crash_recovered_flag,
     };
-    let mut server =
-        HttpWsServer::new(net.sockets_mut(), Some(tls_cfg), timeouts, static_telemetry);
+    let mut server = HttpWsServer::new(
+        net.sockets_mut(),
+        Some(Arc::clone(&tls_cfg)),
+        timeouts,
+        static_telemetry,
+    );
 
     let msix_label = if net.msix_enabled() { "MSI-X" } else { "poll" };
     let meta = RuntimeMetadata {
@@ -883,12 +1064,37 @@ pub unsafe extern "efiapi" fn efi_main(
     }
     let ap_net_workers: Vec<MetalTakeCell<MetalNetWorkerSpec>> =
         pool.workers.into_iter().map(MetalTakeCell::new).collect();
+    let mut ap_wal_devs: Vec<MetalTakeCell<MetalBlockDevice>> = Vec::new();
+    if rss_workers_count > 0 && !devices.extra_nvme_queues.is_empty() {
+        let mut extra_qs = devices.extra_nvme_queues;
+        kernel.with_frame_provider(|pages| {
+            for (idx, q) in extra_qs.drain(..).take(rss_workers_count).enumerate() {
+                let lbl = format!("PCIe NVMe (AP-RSS-{idx})");
+                if let Some(dev) =
+                    MetalBlockDevice::from_nvme_queue(q, pages, DEFAULT_NVME_DMA_PAGES, lbl)
+                {
+                    ap_wal_devs.push(MetalTakeCell::new(dev));
+                }
+            }
+        });
+    }
+    let rss_stats: Vec<RssWorkerStats> = (0..rss_workers_count)
+        .map(|_| RssWorkerStats::new())
+        .collect();
     let shared = Arc::new(TickerShared {
         dedicated_io_core,
         io_mode,
+        compute_shards,
+        timeouts,
+        static_telemetry,
+        tls_config: tls_cfg,
+        last_crash_json: last_crash_json.clone(),
         stop_rss_workers: AtomicBool::new(false),
+        shutdown_requested: AtomicBool::new(false),
         ap_rxs,
         ap_net_workers,
+        ap_wal_devs,
+        rss_stats,
         ap_shard_ptrs,
     });
 
@@ -1004,10 +1210,11 @@ pub unsafe extern "efiapi" fn efi_main(
             let mut leased_ip_str = String::from("pending");
 
             loop {
-                // 1. Advance `smoltcp` (SPDK batched RX/TX doorbells + microsecond clock)
-                //    + DHCPv4 + SharedIpConfig.
+                // 1. Single-pass `smoltcp` ingress (piggybacks TCP ACKs onto HTTP
+                //    responses during `flush_egress` below, cutting TX packets and
+                //    KVM doorbell VM-exits in half) + DHCPv4 + SharedIpConfig.
                 let rx_before = net.rx_packets();
-                let polled = net.poll();
+                let polled = net.poll_ingress();
                 let rx_delta = net.rx_packets().saturating_sub(rx_before);
                 let uptime_ms = polled.uptime_ms;
                 LAST_UPTIME_MS.store(uptime_ms, Ordering::Relaxed);
@@ -1176,14 +1383,16 @@ pub unsafe extern "efiapi" fn efi_main(
                     &live_telemetry,
                     &last_crash_json,
                     #[cfg(feature = "qemu-exit")]
-                    &mut |pages, qd| wal.bench_durable_wal(pages, qd),
+                    &mut |pages, qd, use_fua| wal.bench_durable_wal(pages, qd, use_fua),
                 );
                 let had_injected_trades = !fx.injected_trades.is_empty();
                 for trade in fx.injected_trades {
                     coord.trades_injected += 1;
                     dispatch_trade(trade);
                 }
-                if fx.shutdown_requested && shutdown_at_ms.is_none() {
+                if (fx.shutdown_requested || bsp_shared.shutdown_requested.load(Ordering::Acquire))
+                    && shutdown_at_ms.is_none()
+                {
                     shutdown_at_ms = Some(uptime_ms);
                 }
                 #[cfg(feature = "qemu-exit")]
@@ -1231,9 +1440,10 @@ pub unsafe extern "efiapi" fn efi_main(
                     server.broadcast_ws_text(&latest_ws_json);
                 }
 
-                // 5. Flush outbound replies immediately with coalesced TX doorbell,
-                //    handle shutdown/fault test, or park via adaptive NAPI + MSI-X.
-                let (flush_ms, flush_changed) = net.flush();
+                // 5. Flush outbound replies immediately with coalesced TX doorbell
+                //    (piggybacking TCP ACKs onto HTTP/TLS responses), handle
+                //    shutdown/fault test, or park via adaptive NAPI + MSI-X.
+                let (flush_ms, flush_changed) = net.flush_egress();
                 #[cfg(feature = "qemu-exit")]
                 if let Some(fault_ms) = wx_fault_at_ms
                     && flush_ms.saturating_sub(fault_ms) >= 30
@@ -1304,14 +1514,45 @@ pub unsafe extern "efiapi" fn efi_main(
         .filter(|p| p.load(Ordering::Acquire) != 0)
         .count();
 
+    let mut total_rx_pkts = final_rx_pkts;
+    let mut total_tx_pkts = final_tx_pkts;
+    let mut total_doorbells = final_doorbells;
+    let mut total_msix_irqs = final_msix_irqs;
+    let mut total_tx_drops = final_tx_drops;
+    let mut total_tls_reqs = final_tls_reqs;
+    let mut total_udp_rx = final_udp_rx;
+    let mut total_timeouts = final_timeouts;
+    for st in &shared.rss_stats {
+        total_rx_pkts = total_rx_pkts.saturating_add(st.rx_packets.load(Ordering::Acquire));
+        total_tx_pkts = total_tx_pkts.saturating_add(st.tx_packets.load(Ordering::Acquire));
+        total_doorbells = total_doorbells.saturating_add(st.doorbells.load(Ordering::Acquire));
+        total_msix_irqs = total_msix_irqs.saturating_add(st.msix_irqs.load(Ordering::Acquire));
+        total_tx_drops = total_tx_drops.saturating_add(st.tx_drops.load(Ordering::Acquire));
+        total_tls_reqs = total_tls_reqs.saturating_add(st.tls_reqs.load(Ordering::Acquire));
+        total_udp_rx = total_udp_rx.saturating_add(st.udp_rx.load(Ordering::Acquire));
+        total_timeouts = total_timeouts.saturating_add(st.timeouts.load(Ordering::Acquire));
+    }
+
     #[cfg(feature = "qemu-exit")]
     {
         let mut s = MetalSerial::new();
+        if !shared.rss_stats.is_empty() {
+            let mut per_q = format!("[{final_rx_pkts}");
+            let mut per_q_drops = format!("[{final_tx_drops}");
+            for st in &shared.rss_stats {
+                let _ = write!(per_q, ",{}", st.rx_packets.load(Ordering::Acquire));
+                let _ = write!(per_q_drops, ",{}", st.tx_drops.load(Ordering::Acquire));
+            }
+            per_q.push(']');
+            per_q_drops.push(']');
+            let _ = writeln!(
+                s,
+                "[metal-ticker] RSS per-queue rx_pkts={per_q} tx_drops={per_q_drops}"
+            );
+        }
         let _ = writeln!(
             s,
-            "[metal-ticker] shutdown summary: cores={online_cores}, compute_shards={compute_shards}, ap_shards={distinct_ap_shards}, io_mode={io_mode}, net_q={net_queues}, tx_csum={tx_csum_on}, reports={final_reports}, tls_reqs={final_tls_reqs}, udp_rx={final_udp_rx}, timeouts={final_timeouts}, wdt_pets={final_wdt_pets}, crash_recovered={crash_recovered_flag}, pkts={}/{}, doorbells={final_doorbells}, msix_irqs={final_msix_irqs}, ipi_irqs={}, tx_drops={final_tx_drops}",
-            final_rx_pkts,
-            final_tx_pkts,
+            "[metal-ticker] shutdown summary: cores={online_cores}, compute_shards={compute_shards}, ap_shards={distinct_ap_shards}, io_mode={io_mode}, net_q={net_queues}, tx_csum={tx_csum_on}, reports={final_reports}, tls_reqs={total_tls_reqs}, udp_rx={total_udp_rx}, timeouts={total_timeouts}, wdt_pets={final_wdt_pets}, crash_recovered={crash_recovered_flag}, pkts={total_rx_pkts}/{total_tx_pkts}, doorbells={total_doorbells}, msix_irqs={total_msix_irqs}, ipi_irqs={}, tx_drops={total_tx_drops}",
             ipi_irq_count()
         );
         let _ = writeln!(s, "GLOMMIO_METAL_TICKER_SMOKE_PASS");
@@ -1323,15 +1564,15 @@ pub unsafe extern "efiapi" fn efi_main(
     {
         let _ = (
             final_reports,
-            final_tx_drops,
-            final_msix_irqs,
-            final_tls_reqs,
-            final_timeouts,
+            total_tx_drops,
+            total_msix_irqs,
+            total_tls_reqs,
+            total_timeouts,
             final_wdt_pets,
-            final_udp_rx,
-            final_rx_pkts,
-            final_tx_pkts,
-            final_doorbells,
+            total_udp_rx,
+            total_rx_pkts,
+            total_tx_pkts,
+            total_doorbells,
             distinct_ap_shards,
         );
         // SAFETY: CPL 0 permanent halt on clean exit.
