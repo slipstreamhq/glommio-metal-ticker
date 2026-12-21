@@ -7,18 +7,21 @@ The same compiled `.efi` binary boots directly under both **local QEMU + OVMF** 
 ## Stack (100% Pure Rust, Zero OS Kernel)
 
 - **Layer 0:** [`glommio-metal-hal`](https://github.com/slipstreamhq/glommio-metal-hal) + `glommio-metal-shardheap` (`#[global_allocator]` backed by `shardheap`)
-- **Layer 1:** [`glommio-metal-runtime`](https://github.com/slipstreamhq/glommio-metal-runtime) (`MetalExecutor`, IDT, PIT TSC calibration, Local APIC `STI; HLT` idle)
-- **Layer 2:** [`glommio-metal-drivers`](https://github.com/slipstreamhq/glommio-metal-drivers) (PCIe ECAM, auto-selected AWS Nitro `EnaDevice` or `VirtioNet`, PCIe `NvmeController` or `VirtioBlk` WAL storage, optional `VirtioRng`)
-- **Layer 3:** `smoltcp` (DHCPv4 + 8 concurrent TCP sockets), [`ws-core`](https://github.com/slipstreamhq/ws-core) (`#![no_std]` RFC 6455 WebSockets), and [`journal-core`](https://github.com/slipstreamhq/journal-core) (CRC32C WAL slide persistence)
-- **Layer 4:** [`actor-core`](https://github.com/slipstreamhq/actor-core) (4 partitioned trade aggregation actors + sliding-window Top-10 coordinator)
+- **Layer 1:** [`glommio-metal-runtime`](https://github.com/slipstreamhq/glommio-metal-runtime) (`MetalEarlyBoot` / `MetalKernel` W^X SMP on x86_64 & aarch64, `ShardHeapHooks`, `MetalExecutor`, IDT/GICv3, Local APIC / EL1 timer idle)
+- **Layer 2:** [`glommio-metal-drivers`](https://github.com/slipstreamhq/glommio-metal-drivers) (PCIe ECAM, `IoTopologyPolicy`, AWS Nitro `EnaDevice` / `VirtioNet`, pipelined PCIe `NvmeController` / `VirtioBlk`, `VirtioRng`, `i6300esb` watchdog, CRC32C NVMe `CrashStore` + `install_nvme_crash_hook`)
+- **Layer 3:** [`glommio-metal-net`](https://github.com/slipstreamhq/glommio-metal-net) (`MetalNetPool` per-core `smoltcp` + DHCPv4 + ARP snooping + `MetalUdpSocket`, hardware AES-NI/ARMv8-CE/SHA-NI crypto, `rustls` TLS 1.3, [`quic-core`](https://github.com/slipstreamhq/quic-core) QUIC v1 / HTTP/3 `MetalH3Server`, and `MetalHttpWsServer` over [`ws-core`](https://github.com/slipstreamhq/ws-core))
+- **Layer 4:** [`journal-core`](https://github.com/slipstreamhq/journal-core) (CRC32C WAL slide persistence & recovery) + [`actor-core`](https://github.com/slipstreamhq/actor-core) (dynamic N-core partitioned trade aggregation actors + sliding-window Top-10 coordinator)
 
 ## Endpoints
 
-- `GET /`, `/style.css`, `/app.js`: Embedded live Top-10 stock dashboard
-- `GET /ws/live`: RFC 6455 WebSocket streaming 1-second Top-10 snapshots
+- `GET /`, `/style.css`, `/app.js`: Embedded live Top-10 stock dashboard (HTTP/1.1, TLS 1.3, and HTTP/3)
+- `GET /ws/live`: RFC 6455 WebSocket (`ws://:8080` and `wss://:8443`) streaming 1-second Top-10 snapshots
 - `GET /api/status`: Current Top-10 JSON snapshot
-- `GET /health`: Plain-text liveness probe (NIC driver, leased IP, report count, WAL frames)
+- `GET /health`: Plain-text liveness probe (NIC driver, I/O mode, leased IP, TLS/H3/UDP counters, report count, WAL frames)
+- `GET /metrics`: Prometheus exposition metrics (including `metal_http_requests_total`, `metal_tls_requests_total`, `metal_h3_requests_total`, NVMe WAL latency, and crash recovery)
+- `GET /api/last-crash`: JSON record of any prior W^X / CPU exception recovered from the reserved NVMe crash sector
 - `POST /api/trade`: Inject a trade (`{"ticker":"NVDA","price_cents":14250,"qty":500}`)
+- `UDP :9000`: Zero-copy `PING`, `HEALTH`, and live Top-10 `QUOTE` datagrams
 
 ## Run Locally in QEMU
 

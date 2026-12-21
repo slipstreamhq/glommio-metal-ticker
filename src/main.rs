@@ -4,28 +4,28 @@
 //! with zero Linux kernel:
 //! - Layer 0: `glommio-metal-hal` + `glommio-metal-shardheap` (`ShardAlloc`)
 //! - Layer 1: `glommio-metal-runtime` (`MetalEarlyBoot` / `MetalKernel` W^X +
-//!   dynamic N-core MADT SMP + `MetalChannel` / `MetalOneshot` Dekker IPIs +
-//!   `spawn_local_actor`)
-//! - Layer 2: `glommio-metal-drivers` (`MetalDevices::probe` for AWS ENA /
-//!   VirtIO-Net MSI-X + VirtIO-RNG + pipelined NVMe / VirtIO-Blk
-//!   `MetalBlockDevice` + `MetalNetStack` DHCPv4 / MSI-X NAPI reactor +
-//!   pure-Rust `#![no_std]` TLS 1.3 over `rustls`)
-//! - Layer 3: `ws-core` RFC 6455 WebSocket (WS + WSS) + `journal-core` CRC32C
-//!   WAL persistence & cold-boot recovery + `actor-core` dynamic N-core
-//!   `PartitionActor` shards serving `http://<ip>:8080/` and `https://<ip>:8443/`
+//!   `ShardHeapHooks` + dynamic N-core MADT/PSCI SMP + `MetalChannel` /
+//!   `MetalOneshot` Dekker IPIs + `spawn_local_actor`)
+//! - Layer 2: `glommio-metal-drivers` (`MetalDevices::probe_with_policy` for
+//!   AWS ENA / VirtIO-Net MSI-X + VirtIO-RNG + pipelined NVMe / VirtIO-Blk
+//!   `MetalBlockDevice` + `install_nvme_crash_hook` + `i6300esb` watchdog)
+//! - Layer 3: `glommio-metal-net` (`MetalNetPool` DHCPv4 / MSI-X NAPI reactor +
+//!   hardware AES-NI/ARMv8-CE/SHA-NI crypto + pure-Rust `#![no_std]` TLS 1.3 +
+//!   QUIC v1 / HTTP/3 `MetalH3Server` + `MetalHttpWsServer` HTTP/1.1 & RFC 6455 WS)
+//! - Layer 4: `journal-core` CRC32C WAL persistence & cold-boot recovery +
+//!   `actor-core` dynamic N-core `PartitionActor` shards serving
+//!   `http://<ip>:8080/` and `https://<ip>:8443/` (TLS 1.3 + HTTP/3)
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
-mod h3_server;
-mod http_ws;
+mod routes;
 mod ticker;
 
 use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
-    cell::UnsafeCell,
     fmt::Write as _,
     panic::PanicInfo,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -34,30 +34,23 @@ use core::{
 
 use actor_core::{Actor, ActorContext, ExitReason, LocalReplyTo};
 use glommio_metal_drivers::{
-    ConnTimeoutConfig, CrashDumpRecord, DEFAULT_NVME_DMA_PAGES, EcamRegion, HwAes128Gcm,
-    IoTopologyPolicy, IpChange, MetalBlockDevice, MetalDevices, MetalNetPool, MetalNetWorkerSpec,
-    MetalTimeProvider, MetalUdpSocket, NetStackConfig, NvmeCrashSink, ProbeConfig,
-    build_tls13_server_config, collect_pci_mmio_ranges, generate_self_signed_ed25519,
-    read_crash_sector, refresh_crypto_features, rustls::ServerConfig, seed_metal_rng,
+    DEFAULT_NVME_DMA_PAGES, EcamRegion, IoTopologyPolicy, MetalBlockDevice, MetalDevices,
+    ProbeConfig, collect_pci_mmio_ranges, format_crash_record_json, install_nvme_crash_hook,
+    read_crash_sector, update_crash_uptime_ms,
 };
-use glommio_metal_hal::{
-    DirectMapFrameProvider,
-    addr::DirectMapOffset,
-    frame_alloc::PhysFrameAllocator,
-    tsc::TscCalibration,
-    uefi_abi::{Handle, Status, SystemTable},
+use glommio_metal_hal::uefi_abi::{Handle, Status, SystemTable};
+use glommio_metal_net::{
+    ConnTimeoutConfig, HttpServerConfig, HwAes128Gcm, IpChange, MetalH3Server, MetalHttpWsServer,
+    MetalNetPool, MetalNetWorkerSpec, MetalTimeProvider, MetalUdpSocket, NetStackConfig,
+    build_tls13_server_config, generate_self_signed_ed25519, refresh_crypto_features,
+    rustls::ServerConfig, seed_metal_rng, smoltcp::wire::IpEndpoint,
 };
 use glommio_metal_runtime::{
-    CrashEvent, MetalOneshotSender, MetalReceiver, MetalTakeCell,
-    boot::{
-        MetalBootConfig, MetalEarlyBoot, MetalHeapHooks, MetalSerial, ShardContext, ipi_irq_count,
-    },
-    device_irq_vector, metal_oneshot, metal_unbounded_channel, now, set_crash_hook, spawn_local,
-    spawn_local_actor, yield_now,
-};
-use glommio_metal_shardheap::{
-    install as install_shardheap, install_clock as install_shardheap_clock, shardheap::ShardAlloc,
-    with_frame_provider,
+    MetalOneshotSender, MetalReceiver, MetalTakeCell, ShardHeapHooks,
+    boot::{MetalBootConfig, MetalEarlyBoot, MetalSerial, ShardContext, ipi_irq_count},
+    device_irq_vector,
+    glommio_metal_shardheap::shardheap::ShardAlloc,
+    metal_oneshot, metal_unbounded_channel, now, spawn_local, spawn_local_actor, yield_now,
 };
 use journal_core::{
     DEFAULT_MAX_FRAME_BYTES, WAL_SEGMENT_HEADER_LEN, WalRecordKind, decode_segment_header,
@@ -65,10 +58,9 @@ use journal_core::{
 };
 
 use crate::{
-    h3_server::H3Server,
-    http_ws::{
-        HttpWsServer, LISTEN_PORT, LiveTelemetry, StaticTelemetry, TLS_LISTEN_PORT,
-        format_health_into,
+    routes::{
+        HealthFormatter, LISTEN_PORT, LiveTelemetry, RouteContext, RouteEffects, StaticTelemetry,
+        TLS_LISTEN_PORT, handle_h3_request, handle_http_request, handle_ws_text,
     },
     ticker::{
         CoordinatorState, PartitionState, PartitionSummary, RuntimeMetadata, SLIDE_MS,
@@ -90,40 +82,6 @@ const WATCHDOG_HEARTBEAT_SECS: u32 = 10;
 
 /// Bare-metal zero-copy UDP quote/ping port (`:9000`).
 const UDP_QUOTE_PORT: u16 = 9000;
-
-/// Dedicated lock-free static slot holding the secondary NVMe crash-dump queue.
-/// Written once on BSP before APs run and read at most once inside the
-/// re-entrancy-guarded [`metal_crash_hook`].
-struct CrashSinkSlot(UnsafeCell<Option<NvmeCrashSink>>);
-
-// SAFETY: Populated once during single-threaded BSP init before `CRASH_SINK_READY`
-// is published, and consumed at most once inside `glommio_metal_runtime::invoke_crash_hook`
-// which enforces single-core exclusivity via an atomic `CRASH_IN_PROGRESS` guard.
-unsafe impl Sync for CrashSinkSlot {}
-
-static CRASH_SINK: CrashSinkSlot = CrashSinkSlot(UnsafeCell::new(None));
-static CRASH_SINK_READY: AtomicBool = AtomicBool::new(false);
-static LAST_UPTIME_MS: AtomicU64 = AtomicU64::new(0);
-
-fn metal_crash_hook(ev: &CrashEvent<'_>) {
-    if !CRASH_SINK_READY.load(Ordering::Acquire) {
-        return;
-    }
-    let uptime_ms = LAST_UPTIME_MS.load(Ordering::Relaxed);
-    let rec = CrashDumpRecord::from_runtime_event(ev, uptime_ms);
-    // SAFETY: `invoke_crash_hook` guarantees single-entry execution and `CRASH_SINK_READY`
-    // guarantees BSP finished writing `CRASH_SINK`.
-    let maybe_sink = unsafe { &mut *CRASH_SINK.0.get() };
-    if let Some(sink) = maybe_sink.as_mut() {
-        let page = sink.crash_page_index();
-        let ok = sink.write_crash_record(&rec);
-        let mut s = MetalSerial::new();
-        let _ = writeln!(
-            s,
-            "[metal-ticker] crash dump persisted to NVMe page {page}: ok={ok}"
-        );
-    }
-}
 
 #[cfg(feature = "qemu-exit")]
 fn qemu_exception_exit(code: u32) -> ! {
@@ -153,70 +111,8 @@ fn trigger_wx_rodata_fault() -> ! {
     panic!("expected W^X fault on .rdata write did not trap");
 }
 
-fn format_last_crash_json(rec: Option<&CrashDumpRecord>) -> String {
-    match rec {
-        None => String::from("{\"recovered\":false}\n"),
-        Some(r) => {
-            let mut esc = String::with_capacity(r.message().len() + 16);
-            for ch in r.message().chars() {
-                match ch {
-                    '"' => esc.push_str("\\\""),
-                    '\\' => esc.push_str("\\\\"),
-                    '\n' => esc.push_str("\\n"),
-                    '\r' => {}
-                    c if (c as u32) < 0x20 => {}
-                    c => esc.push(c),
-                }
-            }
-            format!(
-                "{{\"recovered\":true,\"kind\":\"{}\",\"vector\":{},\"error_code\":{},\"apic_id\":{},\"rip\":\"{:#018x}\",\"rsp\":\"{:#018x}\",\"cr2\":\"{:#018x}\",\"cr3\":\"{:#018x}\",\"uptime_ms\":{},\"message\":\"{}\"}}\n",
-                r.kind.as_str(),
-                r.vector,
-                r.error_code,
-                r.apic_id,
-                r.rip,
-                r.rsp,
-                r.cr2,
-                r.cr3,
-                r.uptime_ms,
-                esc,
-            )
-        }
-    }
-}
-
 fn tls_now_unix_secs() -> u64 {
     (BASE_EPOCH_MS / 1000).saturating_add(now().as_nanos() / 1_000_000_000)
-}
-
-/// Connects `glommio-metal-shardheap` to `glommio-metal-runtime::boot`.
-#[derive(Clone, Copy)]
-struct ShardHeapHooks;
-
-impl MetalHeapHooks for ShardHeapHooks {
-    unsafe fn install_heap(
-        self,
-        frames: PhysFrameAllocator<&'static mut [u64]>,
-        direct_map: DirectMapOffset,
-    ) {
-        // SAFETY: Forwarded directly from `MetalEarlyBoot::enter_uefi` with identity-mapped RAM.
-        unsafe { install_shardheap(frames, direct_map, None) };
-    }
-
-    fn with_frame_provider<R>(
-        self,
-        f: impl FnOnce(&mut DirectMapFrameProvider<'_, &'static mut [u64]>) -> R,
-    ) -> R {
-        with_frame_provider(f).expect("shardheap frame provider installed")
-    }
-
-    fn install_clock(self, cal: TscCalibration, boot_tsc: u64) {
-        let _ = install_shardheap_clock(cal, boot_tsc);
-    }
-
-    fn park_current_core(self) {
-        ShardAlloc::park_current_core();
-    }
 }
 
 #[panic_handler]
@@ -406,8 +302,6 @@ impl WalStore {
         };
 
         if use_fua && qd > 1 {
-            // Rolling continuous FUA pipeline across all `pages`: never drains
-            // the NVMe queue to empty between batches.
             let mut all_frames: Vec<Vec<u8>> =
                 (0..pages).map(|_| Vec::with_capacity(144)).collect();
             for (idx, frame) in all_frames.iter_mut().enumerate() {
@@ -566,8 +460,8 @@ struct TickerShared {
 }
 
 /// Per-core secondary RSS network task running lock-free HTTP/1.1 `:8080`,
-/// TLS 1.3 `:8443`, and zero-copy UDP `:9000` on AP cores `1..Q` whenever
-/// multi-queue RSS hardware (`mq-per-core` / `poll-mode`) is active.
+/// TLS 1.3 + HTTP/3 `:8443`, and zero-copy UDP `:9000` on AP cores `1..Q`
+/// whenever multi-queue RSS hardware (`mq-per-core` / `poll-mode`) is active.
 async fn rss_net_worker_task(
     shard_idx: usize,
     ap_slot: usize,
@@ -580,23 +474,31 @@ async fn rss_net_worker_task(
     let queue_index = stack.queue_index();
     let tx_csum = stack.tx_csum_offload();
     let io_mode = shared.io_mode;
+    let health_fmt = HealthFormatter::new(&shared.static_telemetry);
     let mut udp = MetalUdpSocket::bind(stack.sockets_mut(), UDP_QUOTE_PORT, 64, 64)
         .expect("bind AP RSS UDP :9000");
-    let mut h3_server = H3Server::bind(
+    let mut h3_server = MetalH3Server::bind(
         stack.sockets_mut(),
+        TLS_LISTEN_PORT,
+        64,
+        128,
         shard_idx as u8,
         128,
         shared.quic_cert_der.clone(),
         &shared.quic_key_der,
-        shared.static_telemetry,
-    );
-    let mut server = HttpWsServer::with_slot_counts(
+    )
+    .expect("bind AP RSS HTTP/3 UDP :8443");
+    let mut server = MetalHttpWsServer::new(
         stack.sockets_mut(),
         Some(Arc::clone(&shared.tls_config)),
-        shared.timeouts,
-        shared.static_telemetry,
-        16,
-        4,
+        HttpServerConfig {
+            http_port: LISTEN_PORT,
+            tls_port: TLS_LISTEN_PORT,
+            http_slots: 16,
+            tls_slots: 4,
+            timeouts: shared.timeouts,
+            ..HttpServerConfig::default()
+        },
     );
     #[cfg(feature = "qemu-exit")]
     let mut local_wal = WalStore {
@@ -611,7 +513,7 @@ async fn rss_net_worker_task(
     let pong_bytes =
         format!("PONG core={shard_idx} driver={driver} io_mode={io_mode} tx_csum={tx_csum}\n")
             .into_bytes();
-    let mut replies: Vec<(smoltcp::wire::IpEndpoint, Option<String>)> = Vec::with_capacity(32);
+    let mut replies: Vec<(IpEndpoint, Option<String>)> = Vec::with_capacity(32);
     let mut leased_ip_str = stack
         .leased_ip()
         .map(|c| format!("{}", c.address()))
@@ -688,31 +590,51 @@ async fn rss_net_worker_task(
             wal_max_write_us: 0,
             trades_total: 0,
         };
+        let mut h3_reqs_seen = h3_server.requests_served();
+        let route_ctx = RouteContext {
+            static_telemetry: &shared.static_telemetry,
+            health_fmt: &health_fmt,
+            live: &live,
+            wall_ms,
+            compute_shards: shared.compute_shards,
+            latest_snap_json: &empty_snap,
+            latest_ws_json: &empty_snap,
+            last_crash_json: &shared.last_crash_json,
+            h3_reqs: h3_reqs_seen,
+            total_http_reqs: server.total_requests_served(),
+            tls_reqs: server.tls_requests_served(),
+            timeouts: server.timed_out_connections(),
+            ws_clients: server.ws_client_count(),
+        };
         let now_us = now().as_nanos() / 1_000;
-        let (h3_rx, h3_tx) = h3_server.poll(
-            stack.sockets_mut(),
-            now_us,
-            &live,
-            server.tls_requests_served(),
-            server.timed_out_connections(),
-            server.ws_client_count(),
-            &empty_snap,
-        );
+        let (h3_rx, h3_tx) = h3_server.poll(stack.sockets_mut(), now_us, |req, responder| {
+            h3_reqs_seen = h3_reqs_seen.saturating_add(1);
+            handle_h3_request(req, responder, &route_ctx, h3_reqs_seen);
+        });
         let had_h3 = h3_rx > 0 || h3_tx > 0;
+        let http_route_ctx = RouteContext {
+            h3_reqs: h3_server.requests_served(),
+            ..route_ctx
+        };
         let scan_listeners = rx_delta > udp_rx_delta + h3_rx as u64;
-        let fx = server.poll(
+        let mut effects = RouteEffects::default();
+        let outcome = server.poll(
             stack.sockets_mut(),
             wall_ms,
             scan_listeners,
-            shared.compute_shards,
-            &empty_snap,
-            &empty_snap,
-            &live,
-            &shared.last_crash_json,
-            #[cfg(feature = "qemu-exit")]
-            &mut |pages, qd, use_fua| local_wal.bench_durable_wal(pages, qd, use_fua),
+            |req, responder| {
+                handle_http_request(
+                    req,
+                    responder,
+                    &http_route_ctx,
+                    #[cfg(feature = "qemu-exit")]
+                    &mut |pages, qd, use_fua| local_wal.bench_durable_wal(pages, qd, use_fua),
+                    &mut effects,
+                );
+            },
+            |msg, reply| handle_ws_text(msg, reply, &empty_snap),
         );
-        if fx.shutdown_requested {
+        if effects.shutdown_requested {
             shared.shutdown_requested.store(true, Ordering::Release);
         }
 
@@ -722,7 +644,7 @@ async fn rss_net_worker_task(
             || flush_changed
             || had_udp
             || had_h3
-            || fx.has_pending_work
+            || outcome.has_pending_work
             || polled.ip_change.is_some()
         {
             yield_now().await;
@@ -857,7 +779,7 @@ pub unsafe extern "efiapi" fn efi_main(
     let pci_mmio = collect_pci_mmio_ranges(&pci_devices);
 
     // 3. Activate hardened W^X PE32+ page tables, calibrate TSC, install shared IDT/LAPIC,
-    //    and dynamically boot every MADT AP core (`1..=64`).
+    //    and dynamically boot every MADT/PSCI AP core (`1..=64`).
     let kernel = early.harden_and_boot_smp(&pci_mmio);
     let hardened = kernel.hardened_report();
     let online_cores = kernel.online_cores();
@@ -882,12 +804,7 @@ pub unsafe extern "efiapi" fn efi_main(
         pci_devices.len()
     );
 
-    // 4. Policy-driven PCIe auto-probe (`IoTopologyPolicy::Auto`):
-    //    automatically selects `mq-per-core` (multi-queue RSS + per-core MSI-X),
-    //    `sq-dedicated-io` (>= 8 cores with a 1-queue NIC, isolating IRQs on Core 0),
-    //    or `sq-shared-bsp` (1..7 cores with a 1-queue NIC), plus VirtIO-RNG,
-    //    pipelined PCIe NVMe / VirtIO-Blk WAL + dedicated NVMe crash sink, and
-    //    optional Intel `i6300esb` hardware watchdog.
+    // 4. Policy-driven PCIe auto-probe (`IoTopologyPolicy::Auto`).
     let probe_cfg = ProbeConfig::default()
         .with_initial_seed(kernel.boot_tsc())
         .with_watchdog_heartbeat_secs(WATCHDOG_HEARTBEAT_SECS);
@@ -907,17 +824,9 @@ pub unsafe extern "efiapi" fn efi_main(
         }
     });
 
-    // Install zero-alloc NVMe crash-dump sink before launching APs so any panic or
-    // CPU exception (#PF/#GP/#UD/#DF) persists a CRC32C record across reboot.
+    // Install reusable zero-alloc NVMe crash-dump hook before launching APs.
     let crash_sink_page = devices.crash_sink.as_ref().map(|s| s.crash_page_index());
-    if let Some(sink) = devices.crash_sink.take() {
-        // SAFETY: Single-threaded BSP setup before `CRASH_SINK_READY` is set.
-        unsafe {
-            *CRASH_SINK.0.get() = Some(sink);
-        }
-        CRASH_SINK_READY.store(true, Ordering::Release);
-    }
-    set_crash_hook(metal_crash_hook);
+    install_nvme_crash_hook(devices.crash_sink.take());
     #[cfg(feature = "qemu-exit")]
     glommio_metal_runtime::set_exception_exit_hook(qemu_exception_exit);
 
@@ -958,9 +867,8 @@ pub unsafe extern "efiapi" fn efi_main(
         topology.nvme_queue_count, topology.io_core_index
     );
 
-    // Refresh runtime hardware crypto capabilities (now that CR4.OSXSAVE / XCR0
-    // and AArch64 FP/SIMD are active), seed the pure-Rust TLS 1.3 CSPRNG, then
-    // mint an ephemeral Ed25519 X.509 v3 server certificate for HTTPS/WSS `:8443`.
+    // Refresh hardware crypto capabilities, seed the CSPRNG, and mint an
+    // ephemeral Ed25519 X.509 v3 certificate shared by TLS 1.3 and QUIC/HTTP/3.
     let crypto_caps = refresh_crypto_features();
     let tls_preferred = if HwAes128Gcm::is_hardware_supported() {
         "AES-128-GCM"
@@ -989,7 +897,7 @@ pub unsafe extern "efiapi" fn efi_main(
         "[metal-ticker] TLS 1.3 + QUIC/HTTP3 ready on tcp+udp :{TLS_LISTEN_PORT} (hw={crypto_caps}, preferred={tls_preferred}, Ed25519 + X25519)"
     );
 
-    // Check reserved crash-dump sector (final 4 KiB block page) before WAL recovery.
+    // Check reserved crash-dump sector before WAL recovery.
     let mut block_dev = devices.block;
     let recovered_crash = block_dev.as_mut().and_then(read_crash_sector);
     let crash_recovered_flag: u64 = u64::from(recovered_crash.is_some());
@@ -1006,9 +914,9 @@ pub unsafe extern "efiapi" fn efi_main(
             rec.message()
         );
     }
-    let last_crash_json = format_last_crash_json(recovered_crash.as_ref());
+    let last_crash_json = format_crash_record_json(recovered_crash.as_ref());
 
-    // Open WAL block device and recover any CRC32C-verified slides from prior boots!
+    // Open WAL block device and recover any CRC32C-verified slides from prior boots.
     let (mut wal, recovery) = WalStore::open_and_recover(block_dev);
     let wal_label = wal.label();
     let _ = writeln!(
@@ -1052,20 +960,30 @@ pub unsafe extern "efiapi" fn efi_main(
         udp_port: UDP_QUOTE_PORT,
         crash_recovered_flag,
     };
-    let mut server = HttpWsServer::new(
+    let health_fmt = HealthFormatter::new(&static_telemetry);
+    let mut server = MetalHttpWsServer::new(
         net.sockets_mut(),
         Some(Arc::clone(&tls_cfg)),
-        timeouts,
-        static_telemetry,
+        HttpServerConfig {
+            http_port: LISTEN_PORT,
+            tls_port: TLS_LISTEN_PORT,
+            http_slots: 32,
+            tls_slots: 8,
+            timeouts,
+            ..HttpServerConfig::default()
+        },
     );
-    let mut h3_server = H3Server::bind(
+    let mut h3_server = MetalH3Server::bind(
         net.sockets_mut(),
+        TLS_LISTEN_PORT,
+        64,
+        128,
         0,
         128,
         quic_cert_der.clone(),
         &quic_key_der,
-        static_telemetry,
-    );
+    )
+    .expect("bind bare-metal QUIC/HTTP3 UDP :8443");
 
     let msix_label = if net.msix_enabled() { "MSI-X" } else { "poll" };
     let meta = RuntimeMetadata {
@@ -1101,8 +1019,7 @@ pub unsafe extern "efiapi" fn efi_main(
         .collect();
     let rng_seed = devices.rng_entropy;
 
-    // 5. Wire cross-core `MetalChannel`s (and any secondary RSS `MetalNetWorkerSpec`s)
-    //    for Cores `1..online_cores`, then launch the sharded `MetalExecutor` pool.
+    // 5. Wire cross-core channels and secondary RSS workers, then run BSP + APs.
     let mut ap_txs = Vec::with_capacity(aps_online);
     let mut ap_rxs = Vec::with_capacity(aps_online);
     let mut ap_shard_ptrs = Vec::with_capacity(aps_online);
@@ -1258,22 +1175,19 @@ pub unsafe extern "efiapi" fn efi_main(
                 "PONG core=0 driver={nic_driver} io_mode={io_mode} tx_csum={tx_csum_on}\n"
             )
             .into_bytes();
-            let mut udp_replies: Vec<(smoltcp::wire::IpEndpoint, UdpReply)> = Vec::with_capacity(64);
+            let mut udp_replies: Vec<(IpEndpoint, UdpReply)> = Vec::with_capacity(64);
             let mut udp_health_buf = String::with_capacity(384);
             let mut leased_ip_str = String::from("pending");
 
             loop {
-                // 1. Single-pass `smoltcp` ingress (piggybacks TCP ACKs onto HTTP
-                //    responses during `flush_egress` below, cutting TX packets and
-                //    KVM doorbell VM-exits in half) + DHCPv4 + SharedIpConfig.
+                // 1. Single-pass `smoltcp` ingress + DHCPv4 + SharedIpConfig.
                 let rx_before = net.rx_packets();
                 let polled = net.poll_ingress();
                 let rx_delta = net.rx_packets().saturating_sub(rx_before);
                 let uptime_ms = polled.uptime_ms;
-                LAST_UPTIME_MS.store(uptime_ms, Ordering::Relaxed);
+                update_crash_uptime_ms(uptime_ms);
                 let wall_ms = BASE_EPOCH_MS.saturating_add(uptime_ms);
 
-                // Pet hardware watchdog every <= 1 second (well within 10s reset window).
                 if let Some(ref mut wdt) = watchdog
                     && uptime_ms.saturating_sub(last_wdt_ms) >= 500
                 {
@@ -1332,7 +1246,7 @@ pub unsafe extern "efiapi" fn efi_main(
                     }
                 }
 
-                // 2a. Zero-copy, zero-allocation bare-metal UDP :9000 quote/ping fast path.
+                // 2a. Zero-copy bare-metal UDP :9000 quote/ping fast path.
                 udp_replies.clear();
                 while let Some((ep, reply)) =
                     udp.try_recv_in_place(net.sockets_mut(), |payload, ep| {
@@ -1386,11 +1300,11 @@ pub unsafe extern "efiapi" fn efi_main(
                                 wal_max_write_us: wal.max_write_us,
                                 trades_total: coord.trades_generated + coord.trades_injected,
                             };
-                            format_health_into(
+                            health_fmt.format_into(
                                 &mut udp_health_buf,
-                                &static_telemetry,
                                 &snap,
                                 server.tls_requests_served(),
+                                h3_server.requests_served(),
                                 server.timed_out_connections(),
                                 server.ws_client_count(),
                             );
@@ -1403,9 +1317,7 @@ pub unsafe extern "efiapi" fn efi_main(
                     }
                 }
 
-                // 2b. Zero-alloc counter snapshot + HTTP/3 (QUIC v1 UDP :8443) +
-                //     HTTP/HTTPS/WS keep-alive poll (`/health` and `/metrics` are
-                //     lazily formatted only on request).
+                // 2b. HTTP/3 (QUIC v1 UDP :8443) + HTTP/1.1 / TLS 1.3 / WS poll.
                 let live_telemetry = LiveTelemetry {
                     ip: &leased_ip_str,
                     uptime_ms,
@@ -1425,43 +1337,63 @@ pub unsafe extern "efiapi" fn efi_main(
                     wal_max_write_us: wal.max_write_us,
                     trades_total: coord.trades_generated + coord.trades_injected,
                 };
+                let mut h3_reqs_seen = h3_server.requests_served();
+                let route_ctx = RouteContext {
+                    static_telemetry: &static_telemetry,
+                    health_fmt: &health_fmt,
+                    live: &live_telemetry,
+                    wall_ms,
+                    compute_shards,
+                    latest_snap_json: &latest_snap_json,
+                    latest_ws_json: &latest_ws_json,
+                    last_crash_json: &last_crash_json,
+                    h3_reqs: h3_reqs_seen,
+                    total_http_reqs: server.total_requests_served(),
+                    tls_reqs: server.tls_requests_served(),
+                    timeouts: server.timed_out_connections(),
+                    ws_clients: server.ws_client_count(),
+                };
                 let now_us = now().as_nanos() / 1_000;
-                let (h3_rx, h3_tx) = h3_server.poll(
-                    net.sockets_mut(),
-                    now_us,
-                    &live_telemetry,
-                    server.tls_requests_served(),
-                    server.timed_out_connections(),
-                    server.ws_client_count(),
-                    &latest_snap_json,
-                );
+                let (h3_rx, h3_tx) = h3_server.poll(net.sockets_mut(), now_us, |req, responder| {
+                    h3_reqs_seen = h3_reqs_seen.saturating_add(1);
+                    handle_h3_request(req, responder, &route_ctx, h3_reqs_seen);
+                });
                 let had_h3 = h3_rx > 0 || h3_tx > 0;
-                // Only scan idle `TcpState::Listen` slots if non-UDP Ethernet frames arrived.
+                let http_route_ctx = RouteContext {
+                    h3_reqs: h3_server.requests_served(),
+                    ..route_ctx
+                };
                 let scan_listeners = rx_delta > udp_rx_delta + h3_rx as u64;
-                let fx = server.poll(
+                let mut effects = RouteEffects::default();
+                let outcome = server.poll(
                     net.sockets_mut(),
                     wall_ms,
                     scan_listeners,
-                    compute_shards,
-                    &latest_snap_json,
-                    &latest_ws_json,
-                    &live_telemetry,
-                    &last_crash_json,
-                    #[cfg(feature = "qemu-exit")]
-                    &mut |pages, qd, use_fua| wal.bench_durable_wal(pages, qd, use_fua),
+                    |req, responder| {
+                        handle_http_request(
+                            req,
+                            responder,
+                            &http_route_ctx,
+                            #[cfg(feature = "qemu-exit")]
+                            &mut |pages, qd, use_fua| wal.bench_durable_wal(pages, qd, use_fua),
+                            &mut effects,
+                        );
+                    },
+                    |msg, reply| handle_ws_text(msg, reply, &latest_ws_json),
                 );
-                let had_injected_trades = !fx.injected_trades.is_empty();
-                for trade in fx.injected_trades {
+                let had_injected_trades = !effects.injected_trades.is_empty();
+                for trade in effects.injected_trades {
                     coord.trades_injected += 1;
                     dispatch_trade(trade);
                 }
-                if (fx.shutdown_requested || bsp_shared.shutdown_requested.load(Ordering::Acquire))
+                if (effects.shutdown_requested
+                    || bsp_shared.shutdown_requested.load(Ordering::Acquire))
                     && shutdown_at_ms.is_none()
                 {
                     shutdown_at_ms = Some(uptime_ms);
                 }
                 #[cfg(feature = "qemu-exit")]
-                if fx.wx_fault_requested && wx_fault_at_ms.is_none() {
+                if effects.wx_fault_requested && wx_fault_at_ms.is_none() {
                     wx_fault_at_ms = Some(uptime_ms);
                 }
 
@@ -1505,9 +1437,7 @@ pub unsafe extern "efiapi" fn efi_main(
                     server.broadcast_ws_text(&latest_ws_json);
                 }
 
-                // 5. Flush outbound replies immediately with coalesced TX doorbell
-                //    (piggybacking TCP ACKs onto HTTP/TLS responses), handle
-                //    shutdown/fault test, or park via adaptive NAPI + MSI-X.
+                // 5. Coalesced TX egress + shutdown/fault handling + MSI-X/NAPI parking.
                 let (flush_ms, flush_changed) = net.flush_egress();
                 #[cfg(feature = "qemu-exit")]
                 if let Some(fault_ms) = wx_fault_at_ms
@@ -1552,7 +1482,7 @@ pub unsafe extern "efiapi" fn efi_main(
                     || flush_changed
                     || had_h3
                     || had_injected_trades
-                    || fx.has_pending_work
+                    || outcome.has_pending_work
                     || polled.ip_change.is_some()
                 {
                     yield_now().await;

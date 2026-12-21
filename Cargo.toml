@@ -4,7 +4,7 @@ version      = "0.1.0"
 edition      = "2024"
 rust-version = "1.100"
 license      = "Apache-2.0 OR MIT"
-description  = "Pure-Rust bare-metal UEFI unikernel Top-10 stock ticker over glommio-metal-hal, shardheap, glommio-metal-runtime, glommio-metal-drivers (VirtIO/NVMe/AWS ENA), actor-core, journal-core, ws-core, and smoltcp."
+description  = "Pure-Rust bare-metal UEFI unikernel Top-10 stock ticker over glommio-metal-hal, glommio-metal-runtime, glommio-metal-drivers, glommio-metal-net, actor-core, and journal-core."
 repository   = "https://github.com/slipstreamhq/glommio-metal-ticker"
 publish      = false
 
@@ -16,19 +16,16 @@ qemu-exit = []
 
 [dependencies]
 actor-core = { version = "0.2.2", default-features = false }
-bytes = { version = "1", default-features = false }
-glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "c3b4e01", features = ["metal-net", "tls", "quic"] }
+glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "1b4cb1f", features = ["runtime"] }
 glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "61eee39", default-features = false, features = ["alloc"] }
-glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "1b6859b" }
-glommio-metal-shardheap = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "61eee39" }
+glommio-metal-net = { git = "https://github.com/slipstreamhq/glommio-metal-net.git", rev = "fbcf7fb", features = ["metal-net", "tls", "quic", "http", "h3"] }
+glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "b1ea149", features = ["actor-core", "shardheap"] }
 journal-core = { version = "0.1.1", default-features = false }
-smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "socket-udp", "socket-dhcpv4"] }
 # Force pure-software SHA-1/SHA-512 crates on UEFI/bare-metal targets (avoids
-# RustCrypto SSE/SHA-NI intrinsics crashing LLVM at -O0; TLS SHA-256 uses
-# glommio-metal-drivers' naked_asm! SHA-NI / ARMv8 SHA2 kernels instead).
+# RustCrypto SSE/SHA-NI intrinsics crashing LLVM at -O0; TLS/QUIC SHA-256 uses
+# glommio-metal-net's naked_asm! SHA-NI / ARMv8 SHA2 kernels instead).
 sha1 = { version = "0.10", default-features = false, features = ["force-soft"] }
 sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
-ws-core = { git = "https://github.com/slipstreamhq/ws-core.git", rev = "9cfef1b", default-features = false }
 
 [profile.dev]
 panic = "abort"
