@@ -16,10 +16,10 @@ qemu-exit = []
 
 [dependencies]
 actor-core = { version = "0.2.2", default-features = false }
-glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "a1d4652", features = ["runtime"] }
-glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "61eee39", default-features = false, features = ["alloc"] }
-glommio-metal-net = { git = "https://github.com/slipstreamhq/glommio-metal-net.git", rev = "cc5714e", features = ["metal-net", "tls", "quic", "http", "h3"] }
-glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "b1ea149", features = ["actor-core", "shardheap"] }
+glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "a5e47e5", features = ["runtime"] }
+glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "c2acd21", default-features = false, features = ["alloc"] }
+glommio-metal-net = { git = "https://github.com/slipstreamhq/glommio-metal-net.git", rev = "f0b436a", features = ["metal-net", "tls", "quic", "http", "h3"] }
+glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "08f5082", features = ["actor-core", "shardheap"] }
 journal-core = { version = "0.1.1", default-features = false }
 # Force pure-software SHA-1/SHA-512 crates on UEFI/bare-metal targets (avoids
 # RustCrypto SSE/SHA-NI intrinsics crashing LLVM at -O0; TLS/QUIC SHA-256 uses
