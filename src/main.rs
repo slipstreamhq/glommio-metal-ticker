@@ -33,11 +33,11 @@ use core::{
 
 use actor_core::{Actor, ActorContext, ExitReason, LocalReplyTo};
 use glommio_metal_drivers::{
-    ConnTimeoutConfig, CrashDumpRecord, DEFAULT_NVME_DMA_PAGES, EcamRegion, IoTopologyPolicy,
-    IpChange, MetalBlockDevice, MetalDevices, MetalNetPool, MetalNetWorkerSpec, MetalTimeProvider,
-    MetalUdpSocket, NetStackConfig, NvmeCrashSink, ProbeConfig, build_tls13_server_config,
-    collect_pci_mmio_ranges, generate_self_signed_ed25519, read_crash_sector, rustls::ServerConfig,
-    seed_metal_rng,
+    ConnTimeoutConfig, CrashDumpRecord, DEFAULT_NVME_DMA_PAGES, EcamRegion, HwAes128Gcm,
+    IoTopologyPolicy, IpChange, MetalBlockDevice, MetalDevices, MetalNetPool, MetalNetWorkerSpec,
+    MetalTimeProvider, MetalUdpSocket, NetStackConfig, NvmeCrashSink, ProbeConfig,
+    build_tls13_server_config, collect_pci_mmio_ranges, generate_self_signed_ed25519,
+    read_crash_sector, refresh_crypto_features, rustls::ServerConfig, seed_metal_rng,
 };
 use glommio_metal_hal::{
     DirectMapFrameProvider,
@@ -925,8 +925,15 @@ pub unsafe extern "efiapi" fn efi_main(
         topology.nvme_queue_count, topology.io_core_index
     );
 
-    // Seed pure-Rust TLS 1.3 CSPRNG from VirtIO-RNG + RDTSC + MAC, then mint an
-    // ephemeral Ed25519 X.509 v3 server certificate for HTTPS/WSS on `:8443`.
+    // Refresh runtime hardware crypto capabilities (now that CR4.OSXSAVE / XCR0
+    // and AArch64 FP/SIMD are active), seed the pure-Rust TLS 1.3 CSPRNG, then
+    // mint an ephemeral Ed25519 X.509 v3 server certificate for HTTPS/WSS `:8443`.
+    let crypto_caps = refresh_crypto_features();
+    let tls_preferred = if HwAes128Gcm::is_hardware_supported() {
+        "AES-128-GCM"
+    } else {
+        "ChaCha20-Poly1305"
+    };
     let mut seed_buf = [0u8; 24];
     seed_buf[0..8].copy_from_slice(&devices.rng_entropy.to_le_bytes());
     seed_buf[8..16].copy_from_slice(&kernel.boot_tsc().to_le_bytes());
@@ -944,7 +951,7 @@ pub unsafe extern "efiapi" fn efi_main(
     .expect("build pure-Rust no_std TLS 1.3 ServerConfig");
     let _ = writeln!(
         serial,
-        "[metal-ticker] TLS 1.3 ready on :{TLS_LISTEN_PORT} (pure-Rust Ed25519 + X25519 + ChaCha20/AES-GCM)"
+        "[metal-ticker] TLS 1.3 ready on :{TLS_LISTEN_PORT} (hw={crypto_caps}, preferred={tls_preferred}, Ed25519 + X25519)"
     );
 
     // Check reserved crash-dump sector (final 4 KiB block page) before WAL recovery.

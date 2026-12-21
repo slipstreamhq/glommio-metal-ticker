@@ -37,6 +37,7 @@ const LISTEN_HTTP: &str = "0.0.0.0:8080";
 const LISTEN_TLS: &str = "0.0.0.0:8443";
 const LISTEN_UDP: &str = "0.0.0.0:9000";
 const PAGE_BYTES: usize = 4096;
+static BULK_BENCH_PAYLOAD: [u8; 16_384] = [b'G'; 16_384];
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static HTTP_REQS: AtomicU64 = AtomicU64::new(0);
@@ -227,6 +228,27 @@ async fn handle_http_conn(
         HTTP_REQS.fetch_add(1, Ordering::Relaxed);
         let (status, ctype, body) = match (method, path) {
             ("GET", "/health") => ("200 OK", "text/plain", make_health_body(cores)),
+            ("GET", "/bench/bulk") => {
+                let bytes = parse_query_usize(raw_path, "bytes", BULK_BENCH_PAYLOAD.len())
+                    .clamp(1, BULK_BENCH_PAYLOAD.len());
+                let conn_hdr = if want_close { "close" } else { "keep-alive" };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {bytes}\r\nConnection: {conn_hdr}\r\n\r\n"
+                );
+                if stream.write_all(hdr.as_bytes()).await.is_err()
+                    || stream
+                        .write_all(&BULK_BENCH_PAYLOAD[..bytes])
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+                if want_close {
+                    let _ = stream.flush().await;
+                    return;
+                }
+                continue;
+            }
             ("GET", "/bench/wal") => {
                 let pages = parse_query_usize(raw_path, "pages", 128);
                 let qd = parse_query_usize(raw_path, "qd", 1);
@@ -279,8 +301,14 @@ async fn handle_tls_conn(mut stream: TcpStream, tls_cfg: Arc<ServerConfig>, core
         if let Some(head_end) = find_header_end(&plain_rx) {
             let req_str = String::from_utf8_lossy(&plain_rx[..head_end]).into_owned();
             plain_rx.drain(..head_end);
+            let mut lines = req_str.split("\r\n");
+            let req_line = lines.next().unwrap_or("");
+            let mut parts = req_line.split_whitespace();
+            let _method = parts.next().unwrap_or("");
+            let raw_path = parts.next().unwrap_or("/");
+            let path = raw_path.split('?').next().unwrap_or(raw_path);
             let mut want_close = false;
-            for l in req_str.split("\r\n").skip(1) {
+            for l in lines {
                 if let Some((k, v)) = l.split_once(':')
                     && k.trim().eq_ignore_ascii_case("connection")
                     && v.trim().eq_ignore_ascii_case("close")
@@ -289,14 +317,30 @@ async fn handle_tls_conn(mut stream: TcpStream, tls_cfg: Arc<ServerConfig>, core
                 }
             }
             TLS_REQS.fetch_add(1, Ordering::Relaxed);
-            let body = make_health_body(cores);
             let conn_hdr = if want_close { "close" } else { "keep-alive" };
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n{body}",
-                body.len()
-            );
-            if conn.writer().write_all(resp.as_bytes()).is_err() {
-                return;
+            if path == "/bench/bulk" {
+                let bytes = parse_query_usize(raw_path, "bytes", BULK_BENCH_PAYLOAD.len())
+                    .clamp(1, BULK_BENCH_PAYLOAD.len());
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {bytes}\r\nConnection: {conn_hdr}\r\n\r\n"
+                );
+                if conn.writer().write_all(hdr.as_bytes()).is_err()
+                    || conn
+                        .writer()
+                        .write_all(&BULK_BENCH_PAYLOAD[..bytes])
+                        .is_err()
+                {
+                    return;
+                }
+            } else {
+                let body = make_health_body(cores);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n{body}",
+                    body.len()
+                );
+                if conn.writer().write_all(resp.as_bytes()).is_err() {
+                    return;
+                }
             }
             if want_close {
                 conn.send_close_notify();

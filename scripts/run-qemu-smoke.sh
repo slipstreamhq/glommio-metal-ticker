@@ -137,6 +137,7 @@ HOST_UDP_PORT="$(alloc_udp_port)"
 LOG_FILE="$WORK_DIR/serial-boot1.log"
 echo "==> Boot #1 (smp=${SMP_CORES}, http=:${HOST_PORT}->:8080, https=:${HOST_TLS_PORT}->:8443, udp=:${HOST_UDP_PORT}->:9000)"
 boot_qemu "$HOST_PORT" "$HOST_TLS_PORT" "$HOST_UDP_PORT" "$LOG_FILE"
+grep "TLS 1.3 ready" "$LOG_FILE" || true
 
 echo "==> Checking plaintext HTTP endpoints (:8080)..."
 INDEX_HTML="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/")"
@@ -260,7 +261,7 @@ ctx.minimum_version = ssl.TLSVersion.TLSv1_3
 ctx.check_hostname = False
 ctx.verify_mode = ssl.CERT_NONE
 
-# 1. HTTPS GET /health over TLS 1.3
+# 1. HTTPS GET /health + 16 KiB /bench/bulk over TLS 1.3
 with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
     with ctx.wrap_socket(raw, server_hostname="glommio-metal-ticker.local") as tls:
         ver = tls.version()
@@ -275,6 +276,19 @@ with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
             resp += chunk
         assert b"200 OK" in resp and b"tls=true" in resp, resp
         print(f"    HTTPS /health -> {ver} cipher={cipher[0]} ({len(resp)} bytes)")
+
+with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+    with ctx.wrap_socket(raw, server_hostname="glommio-metal-ticker.local") as tls:
+        tls.sendall(b"GET /bench/bulk?bytes=16384 HTTP/1.1\r\nHost: glommio-metal-ticker.local\r\nConnection: close\r\n\r\n")
+        resp = b""
+        while True:
+            chunk = tls.recv(8192)
+            if not chunk:
+                break
+            resp += chunk
+        head, body = resp.split(b"\r\n\r\n", 1)
+        assert b"200 OK" in head and len(body) == 16384 and body == b"G" * 16384, (head, len(body))
+        print(f"    HTTPS /bench/bulk -> {tls.cipher()[0]} verified 16384-byte payload")
 
 # 2. WSS /ws/live over TLS 1.3
 key = base64.b64encode(os.urandom(16)).decode()

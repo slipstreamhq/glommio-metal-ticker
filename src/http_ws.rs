@@ -46,6 +46,10 @@ const TCP_TX_BUF_BYTES: usize = 65_536;
 const MAX_HTTP_REQ_BYTES: usize = 4096;
 const MAX_WS_TX_BACKLOG: usize = 32_768;
 
+/// Deterministic 16 KiB static payload for bulk HTTP/TLS streaming benchmarks.
+#[cfg(feature = "qemu-exit")]
+static BULK_BENCH_PAYLOAD: [u8; 16_384] = [b'G'; 16_384];
+
 // Ensure all HTTP + TLS slots fit inside our 64-bit `active_mask`.
 const _: () = assert!(NUM_HTTP_SLOTS + NUM_TLS_SLOTS <= 64);
 
@@ -834,9 +838,13 @@ impl HttpWsServer {
             // 4. Encrypt & drain outbound bytes into smoltcp's TCP send buffer.
             if let Some(tls) = &mut slot.tls {
                 if slot.tx_off < slot.tx_buf.len() {
-                    tls.queue_plaintext(&slot.tx_buf[slot.tx_off..]);
-                    slot.tx_buf.clear();
-                    slot.tx_off = 0;
+                    if slot.tx_off == 0 {
+                        tls.queue_plaintext_buf(&mut slot.tx_buf);
+                    } else {
+                        tls.queue_plaintext(&slot.tx_buf[slot.tx_off..]);
+                        slot.tx_buf.clear();
+                        slot.tx_off = 0;
+                    }
                 }
                 if slot.mode == ConnMode::HttpWriteClose && slot.tx_buf.is_empty() {
                     tls.queue_close_notify();
@@ -1125,6 +1133,18 @@ fn handle_http_request(
                 "text/plain",
                 b"triggering W^X rodata page fault\n",
                 false,
+            );
+        }
+        #[cfg(feature = "qemu-exit")]
+        ("GET", "/bench/bulk") => {
+            let bytes = parse_query_usize(raw_path, "bytes", BULK_BENCH_PAYLOAD.len())
+                .clamp(1, BULK_BENCH_PAYLOAD.len());
+            queue_http_response(
+                slot,
+                "200 OK",
+                "application/octet-stream",
+                &BULK_BENCH_PAYLOAD[..bytes],
+                keep_alive,
             );
         }
         #[cfg(feature = "qemu-exit")]

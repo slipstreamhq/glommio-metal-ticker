@@ -296,7 +296,7 @@ if [[ "$NET_MODE" == "mq" ]]; then
 else
     stop_passt
 fi
-grep -E "I/O topology:|RSS per-queue rx_pkts=|shutdown summary:" "$METAL_LOG" || true
+grep -E "I/O topology:|TLS 1.3 ready|RSS per-queue rx_pkts=|shutdown summary:" "$METAL_LOG" || true
 
 # =========================================================================
 # GUEST B: Matching Linux 7.3.8 KVM VM running Glommio (io_uring + DmaFile)

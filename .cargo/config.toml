@@ -1,20 +1,15 @@
-# Force pure-Rust constant-time scalar crypto backends on bare-metal / UEFI
-# targets (where Rust disables SSE/AVX in the default codegen ABI so LLVM
-# cannot split 128/256-bit SIMD target_feature intrinsics).
+# Keep curve25519-dalek on its constant-time serial backend for `-sse` UEFI
+# targets (LLVM cannot split curve25519-dalek's 128/256-bit SIMD intrinsics
+# when baseline SSE is disabled). Symmetric TLS 1.3 crypto (AES-128-GCM,
+# ChaCha20-Poly1305, SHA-256) uses glommio-metal-drivers' runtime-dispatched
+# hardware kernels (AES-NI/PCLMULQDQ/AVX2/SHA-NI on x86_64, ARMv8 Crypto on
+# aarch64) with zero target-feature overrides required.
 [target.x86_64-unknown-uefi]
 rustflags = [
-    "--cfg", "aes_force_soft",
-    "--cfg", "chacha20_force_soft",
-    "--cfg", "poly1305_force_soft",
-    "--cfg", "polyval_force_soft",
     "--cfg", "curve25519_dalek_backend=\"serial\"",
 ]
 
 [target.x86_64-unknown-none]
 rustflags = [
-    "--cfg", "aes_force_soft",
-    "--cfg", "chacha20_force_soft",
-    "--cfg", "poly1305_force_soft",
-    "--cfg", "polyval_force_soft",
     "--cfg", "curve25519_dalek_backend=\"serial\"",
 ]

@@ -17,14 +17,17 @@ qemu-exit = []
 [dependencies]
 actor-core = { version = "0.2.2", default-features = false }
 bytes = { version = "1", default-features = false }
-glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "ea21560", features = ["metal-net", "tls"] }
-glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "4df4c4e", default-features = false, features = ["alloc"] }
-glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "aec96f0" }
-glommio-metal-shardheap = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "4df4c4e" }
+glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "3933d24", features = ["metal-net", "tls"] }
+glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "61eee39", default-features = false, features = ["alloc"] }
+glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "1b6859b" }
+glommio-metal-shardheap = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "61eee39" }
 journal-core = { version = "0.1.1", default-features = false }
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "socket-udp", "socket-dhcpv4"] }
-# Force pure-software SHA-1 on UEFI/bare-metal targets (avoids SSE/SHA-NI intrinsics at -O0).
+# Force pure-software SHA-1/SHA-512 crates on UEFI/bare-metal targets (avoids
+# RustCrypto SSE/SHA-NI intrinsics crashing LLVM at -O0; TLS SHA-256 uses
+# glommio-metal-drivers' naked_asm! SHA-NI / ARMv8 SHA2 kernels instead).
 sha1 = { version = "0.10", default-features = false, features = ["force-soft"] }
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
 ws-core = { git = "https://github.com/slipstreamhq/ws-core.git", rev = "9cfef1b", default-features = false }
 
 [profile.dev]

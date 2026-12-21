@@ -263,43 +263,103 @@ fn bench_tls_handshakes(host: &str, port: u16, count: usize) -> Stats {
     summarize(lats, t0.elapsed(), 0)
 }
 
-fn bench_tls_keepalive(host: &str, port: u16, count: usize) -> Stats {
+fn bench_tls_keepalive_path(
+    host: &str,
+    port: u16,
+    path: &str,
+    conc: usize,
+    total_reqs: usize,
+    expected_min_body: usize,
+) -> (Stats, String) {
     let cfg = build_tls_client_cfg();
     let addr = format!("{host}:{port}");
-    let req = "GET /health HTTP/1.1\r\nHost: glommio-metal-ticker.local\r\nConnection: keep-alive\r\n\r\n";
-    let mut lats = Vec::with_capacity(count);
-    let mut buf = Vec::with_capacity(4096);
-    let mut reconnects = 0u64;
-    let mut stream: Option<StreamOwned<ClientConnection, TcpStream>> = None;
+    let req = Arc::new(
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: glommio-metal-ticker.local\r\nConnection: keep-alive\r\n\r\n"
+        )
+        .into_bytes(),
+    );
+    let per_worker = total_reqs / conc.max(1);
+    let reconnects = Arc::new(AtomicU64::new(0));
+    let cipher_out = Arc::new(std::sync::Mutex::new(String::new()));
 
     let t0 = Instant::now();
-    for _ in 0..count {
-        let s0 = Instant::now();
-        loop {
-            if stream.is_none() {
-                let tcp = TcpStream::connect(&addr).expect("tls ka connect");
-                let _ = tcp.set_nodelay(true);
-                let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
-                let sn = ServerName::try_from("glommio-metal-ticker.local").unwrap();
-                let client = ClientConnection::new(Arc::clone(&cfg), sn).unwrap();
-                stream = Some(StreamOwned::new(client, tcp));
-            }
-            let s = stream.as_mut().unwrap();
-            if s.write_all(req.as_bytes()).is_ok()
-                && let Ok(keep) = read_http_response(s, &mut buf)
-            {
-                if !keep {
+    let mut threads = Vec::with_capacity(conc);
+    for _ in 0..conc {
+        let cfg = Arc::clone(&cfg);
+        let addr = addr.clone();
+        let req = Arc::clone(&req);
+        let reconnects = Arc::clone(&reconnects);
+        let cipher_out = Arc::clone(&cipher_out);
+        threads.push(thread::spawn(move || {
+            let mut lats = Vec::with_capacity(per_worker);
+            let mut buf = Vec::with_capacity(expected_min_body + 1024);
+            let mut stream: Option<StreamOwned<ClientConnection, TcpStream>> = None;
+
+            for _ in 0..per_worker {
+                let s0 = Instant::now();
+                let mut attempts = 0;
+                loop {
+                    attempts += 1;
+                    if stream.is_none() {
+                        match TcpStream::connect(&addr) {
+                            Ok(tcp) => {
+                                let _ = tcp.set_nodelay(true);
+                                let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                                let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+                                let sn =
+                                    ServerName::try_from("glommio-metal-ticker.local").unwrap();
+                                let client = ClientConnection::new(Arc::clone(&cfg), sn).unwrap();
+                                stream = Some(StreamOwned::new(client, tcp));
+                            }
+                            Err(_) if attempts < 32 => {
+                                thread::sleep(Duration::from_millis(2));
+                                continue;
+                            }
+                            Err(e) => panic!("tls ka connect failed: {e}"),
+                        }
+                    }
+                    let s = stream.as_mut().unwrap();
+                    if s.write_all(&req).is_ok()
+                        && let Ok(keep) = read_http_response(s, &mut buf)
+                    {
+                        assert!(
+                            buf.len() >= expected_min_body,
+                            "short TLS response ({} < {expected_min_body})",
+                            buf.len()
+                        );
+                        if let Ok(mut guard) = cipher_out.lock()
+                            && guard.is_empty()
+                            && let Some(cs) = s.conn.negotiated_cipher_suite()
+                        {
+                            *guard = format!("{:?}", cs.suite());
+                        }
+                        if !keep {
+                            stream = None;
+                            reconnects.fetch_add(1, Ordering::Relaxed);
+                        }
+                        break;
+                    }
                     stream = None;
-                    reconnects += 1;
+                    reconnects.fetch_add(1, Ordering::Relaxed);
+                    if attempts >= 32 {
+                        panic!("TLS keep-alive request failed after 32 attempts");
+                    }
+                    thread::sleep(Duration::from_millis(1));
                 }
-                break;
+                lats.push(s0.elapsed().as_micros() as u64);
             }
-            stream = None;
-            reconnects += 1;
-        }
-        lats.push(s0.elapsed().as_micros() as u64);
+            lats
+        }));
     }
-    summarize(lats, t0.elapsed(), reconnects)
+
+    let mut all = Vec::with_capacity(total_reqs);
+    for t in threads {
+        all.extend(t.join().unwrap());
+    }
+    let stats = summarize(all, t0.elapsed(), reconnects.load(Ordering::Relaxed));
+    let cipher = cipher_out.lock().unwrap().clone();
+    (stats, cipher)
 }
 
 fn bench_udp(host: &str, port: u16, conc: usize, total_reqs: usize) -> Stats {
@@ -344,6 +404,14 @@ fn http_get_body(host: &str, port: u16, path: &str) -> String {
     String::from_utf8_lossy(&buf[head_end..]).trim().to_string()
 }
 
+fn print_row_bulk(name: &str, s: &Stats, payload_bytes: usize, cipher: &str) {
+    let mib_s = ((s.count as f64) * (payload_bytes as f64)) / (s.elapsed_s * 1024.0 * 1024.0);
+    println!(
+        "{name:<22} | {:>10.1} rps | {:>7.1} MiB/s | p50={:>5}us | p95={:>5}us | p99={:>5}us | n={} ({:.2}s, re={}, {cipher})",
+        s.rps, mib_s, s.p50_us, s.p95_us, s.p99_us, s.count, s.elapsed_s, s.reconnects
+    );
+}
+
 fn print_row(name: &str, s: &Stats) {
     println!(
         "{name:<22} | {:>10.1} rps | p50={:>5}us | p95={:>5}us | p99={:>5}us | p99.9={:>6}us | n={} ({:.2}s, re={})",
@@ -381,8 +449,16 @@ fn main() {
 
     let tls_hs = bench_tls_handshakes(host, tls_port, 40);
     print_row("tls13_handshake_c1", &tls_hs);
-    let tls_ka = bench_tls_keepalive(host, tls_port, 400);
+    let (tls_ka, tls_cipher) = bench_tls_keepalive_path(host, tls_port, "/health", 1, 400, 64);
     print_row("tls13_keepalive_c1", &tls_ka);
+    let (tls_ka_c4, _) = bench_tls_keepalive_path(host, tls_port, "/health", 4, 800, 64);
+    print_row("tls13_keepalive_c4", &tls_ka_c4);
+    let (tls_bulk_c1, _) =
+        bench_tls_keepalive_path(host, tls_port, "/bench/bulk?bytes=16384", 1, 400, 16_384);
+    print_row_bulk("tls13_bulk_16k_c1", &tls_bulk_c1, 16_384, &tls_cipher);
+    let (tls_bulk_c4, _) =
+        bench_tls_keepalive_path(host, tls_port, "/bench/bulk?bytes=16384", 4, 800, 16_384);
+    print_row_bulk("tls13_bulk_16k_c4", &tls_bulk_c4, 16_384, &tls_cipher);
 
     let u_seq = bench_udp(host, udp_port, 1, 3000);
     print_row("udp_ping_c1", &u_seq);
