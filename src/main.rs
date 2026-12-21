@@ -539,7 +539,12 @@ async fn rss_net_worker_task(
             }
         }
         let (_, flush_changed) = stack.flush();
-        if polled.socket_changed || flush_changed || had_udp {
+        if stack.has_rx_pending()
+            || polled.socket_changed
+            || flush_changed
+            || had_udp
+            || polled.ip_change.is_some()
+        {
             yield_now().await;
         } else {
             stack.wait_for_activity(Duration::from_millis(20)).await;
@@ -999,8 +1004,11 @@ pub unsafe extern "efiapi" fn efi_main(
             let mut leased_ip_str = String::from("pending");
 
             loop {
-                // 1. Advance `smoltcp` (SPDK batched RX/TX doorbells) + DHCPv4 + SharedIpConfig.
+                // 1. Advance `smoltcp` (SPDK batched RX/TX doorbells + microsecond clock)
+                //    + DHCPv4 + SharedIpConfig.
+                let rx_before = net.rx_packets();
                 let polled = net.poll();
+                let rx_delta = net.rx_packets().saturating_sub(rx_before);
                 let uptime_ms = polled.uptime_ms;
                 LAST_UPTIME_MS.store(uptime_ms, Ordering::Relaxed);
                 let wall_ms = BASE_EPOCH_MS.saturating_add(uptime_ms);
@@ -1091,7 +1099,7 @@ pub unsafe extern "efiapi" fn efi_main(
                 {
                     udp_replies.push((ep, reply));
                 }
-                let had_udp = !udp_replies.is_empty();
+                let udp_rx_delta = udp_replies.len() as u64;
                 let wdt_pets_now = watchdog.as_ref().map_or(0, |w| w.pet_count());
                 for (ep, reply) in udp_replies.drain(..) {
                     match reply {
@@ -1156,9 +1164,12 @@ pub unsafe extern "efiapi" fn efi_main(
                     wal_max_write_us: wal.max_write_us,
                     trades_total: coord.trades_generated + coord.trades_injected,
                 };
+                // Only scan idle `TcpState::Listen` slots if non-UDP Ethernet frames arrived.
+                let scan_listeners = rx_delta > udp_rx_delta;
                 let fx = server.poll(
                     net.sockets_mut(),
                     wall_ms,
+                    scan_listeners,
                     compute_shards,
                     &latest_snap_json,
                     &latest_ws_json,
@@ -1168,7 +1179,6 @@ pub unsafe extern "efiapi" fn efi_main(
                     &mut |pages, qd| wal.bench_durable_wal(pages, qd),
                 );
                 let had_injected_trades = !fx.injected_trades.is_empty();
-                let had_http_reqs = fx.requests_served > 0;
                 for trade in fx.injected_trades {
                     coord.trades_injected += 1;
                     dispatch_trade(trade);
@@ -1221,7 +1231,8 @@ pub unsafe extern "efiapi" fn efi_main(
                     server.broadcast_ws_text(&latest_ws_json);
                 }
 
-                // 5. Flush outbound replies immediately, handle clean shutdown/fault test, or park on MSI-X.
+                // 5. Flush outbound replies immediately with coalesced TX doorbell,
+                //    handle shutdown/fault test, or park via adaptive NAPI + MSI-X.
                 let (flush_ms, flush_changed) = net.flush();
                 #[cfg(feature = "qemu-exit")]
                 if let Some(fault_ms) = wx_fault_at_ms
@@ -1260,11 +1271,12 @@ pub unsafe extern "efiapi" fn efi_main(
                     );
                 }
 
-                if polled.socket_changed
+                if net.has_rx_pending()
+                    || polled.socket_changed
                     || flush_changed
                     || had_injected_trades
-                    || had_udp
-                    || had_http_reqs
+                    || fx.has_pending_work
+                    || polled.ip_change.is_some()
                 {
                     yield_now().await;
                 } else {

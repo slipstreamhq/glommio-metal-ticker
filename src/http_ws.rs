@@ -46,6 +46,9 @@ const TCP_TX_BUF_BYTES: usize = 65_536;
 const MAX_HTTP_REQ_BYTES: usize = 4096;
 const MAX_WS_TX_BACKLOG: usize = 32_768;
 
+// Ensure all HTTP + TLS slots fit inside our 64-bit `active_mask`.
+const _: () = assert!(NUM_HTTP_SLOTS + NUM_TLS_SLOTS <= 64);
+
 /// Static immutable unikernel descriptors used to lazily format `/health` and
 /// `/metrics` responses on demand.
 #[derive(Debug, Clone, Copy)]
@@ -86,6 +89,85 @@ pub struct LiveTelemetry<'a> {
     pub wal_last_write_us: u64,
     pub wal_max_write_us: u64,
     pub trades_total: u64,
+}
+
+#[inline]
+fn push_u64_ascii_str(out: &mut String, mut n: u64) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    // SAFETY: `tmp[i..]` contains exclusively ASCII digits `'0'..='9'`.
+    // Using `from_utf8` keeps `#![forbid(unsafe_code)]` intact.
+    if let Ok(digits) = core::str::from_utf8(&tmp[i..]) {
+        out.push_str(digits);
+    }
+}
+
+fn build_health_static_prefix(st: &StaticTelemetry) -> String {
+    format!(
+        "ok driver={} io_mode={} net_q={} tx_csum={} cores={} compute_shards={} ip=",
+        st.nic_driver, st.io_mode, st.net_queues, st.tx_csum_on, st.online_cores, st.compute_shards,
+    )
+}
+
+fn build_health_mid_static(st: &StaticTelemetry) -> String {
+    format!(
+        " port={LISTEN_PORT} tls_port={TLS_LISTEN_PORT} udp_port={} tls={} tls_reqs=",
+        st.udp_port, st.tls_on,
+    )
+}
+
+fn build_health_tail_static(st: &StaticTelemetry) -> String {
+    format!(" msix={} msix_irqs=", st.msix_on)
+}
+
+/// Fast zero-`core::fmt` formatting of the `/health` plain-text response into
+/// `out` using precomputed static segments and direct ASCII integer encoding.
+#[allow(clippy::too_many_arguments)]
+fn format_health_fast(
+    out: &mut String,
+    prefix: &str,
+    mid: &str,
+    tail: &str,
+    crash_recovered_flag: u64,
+    live: &LiveTelemetry<'_>,
+    tls_reqs: u64,
+    timeouts: u64,
+    ws_clients: usize,
+) {
+    out.clear();
+    out.push_str(prefix);
+    out.push_str(live.ip);
+    out.push_str(mid);
+    push_u64_ascii_str(out, tls_reqs);
+    out.push_str(" udp_rx=");
+    push_u64_ascii_str(out, live.udp_rx);
+    out.push_str(" timeouts=");
+    push_u64_ascii_str(out, timeouts);
+    out.push_str(" reports=");
+    push_u64_ascii_str(out, live.reports_published);
+    out.push_str(" wal=");
+    push_u64_ascii_str(out, live.wal_frames_persisted);
+    out.push_str(" wal_recovered=");
+    push_u64_ascii_str(out, live.wal_frames_recovered);
+    out.push_str(" crash_recovered=");
+    push_u64_ascii_str(out, crash_recovered_flag);
+    out.push_str(" wdt_pets=");
+    push_u64_ascii_str(out, live.wdt_pets);
+    out.push_str(" ws=");
+    push_u64_ascii_str(out, ws_clients as u64);
+    out.push_str(tail);
+    push_u64_ascii_str(out, live.irq_count);
+    out.push_str(" ipi_irqs=");
+    push_u64_ascii_str(out, live.ipi_irqs);
+    out.push('\n');
 }
 
 /// Formats the `/health` plain-text response into `out` without allocating a
@@ -257,6 +339,9 @@ pub struct HttpTickEffects {
     pub wx_fault_requested: bool,
     /// Total HTTP/HTTPS requests served during this tick.
     pub requests_served: u64,
+    /// True if at least one connection still has unsent outbound data or
+    /// pipelined inbound data requiring another immediate poll pass.
+    pub has_pending_work: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,12 +383,19 @@ impl ConnSlot {
 }
 
 /// Multi-connection HTTP/1.1 + TLS 1.3 HTTPS + WebSocket (WS/WSS) server backed
-/// by fixed pools of `smoltcp` TCP sockets and idle timeout eviction.
+/// by fixed pools of `smoltcp` TCP sockets, 64-bit active-slot bitmask tracking,
+/// and idle timeout eviction.
 pub struct HttpWsServer {
     slots: Vec<ConnSlot>,
+    /// Bit `i` is set whenever `slots[i]` is not currently in `TcpState::Listen`.
+    active_mask: u64,
+    ws_clients: usize,
     tls_config: Option<Arc<ServerConfig>>,
     timeouts: ConnTimeoutConfig,
     static_telemetry: StaticTelemetry,
+    health_prefix: String,
+    health_mid: String,
+    health_tail: String,
     timed_out_connections: u64,
     total_requests_served: u64,
     tls_requests_served: u64,
@@ -335,11 +427,19 @@ impl HttpWsServer {
                 slots.push(Self::alloc_slot(sockets, TLS_LISTEN_PORT, true));
             }
         }
+        let health_prefix = build_health_static_prefix(&static_telemetry);
+        let health_mid = build_health_mid_static(&static_telemetry);
+        let health_tail = build_health_tail_static(&static_telemetry);
         Self {
             slots,
+            active_mask: 0,
+            ws_clients: 0,
             tls_config,
             timeouts,
             static_telemetry,
+            health_prefix,
+            health_mid,
+            health_tail,
             timed_out_connections: 0,
             total_requests_served: 0,
             tls_requests_served: 0,
@@ -377,11 +477,9 @@ impl HttpWsServer {
 
     /// Returns the number of currently upgraded `/ws/live` WebSocket clients
     /// (across both plaintext WS and TLS 1.3 WSS).
-    pub fn ws_client_count(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|s| s.mode == ConnMode::WebSocket)
-            .count()
+    #[inline]
+    pub const fn ws_client_count(&self) -> usize {
+        self.ws_clients
     }
 
     /// Total connections evicted due to Slowloris, handshake, write-stall, or
@@ -400,8 +498,15 @@ impl HttpWsServer {
     /// Broadcasts one RFC 6455 text frame (`ws_json`) to every upgraded `/ws/live`
     /// client (both WS and TLS 1.3 WSS).
     pub fn broadcast_ws_text(&mut self, ws_json: &str) {
+        if self.ws_clients == 0 {
+            return;
+        }
         let frame = encode_ws_frame(true, OPCODE_TEXT, None, ws_json.as_bytes());
-        for slot in &mut self.slots {
+        let mut bits = self.active_mask;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let slot = &mut self.slots[idx];
             if slot.mode != ConnMode::WebSocket {
                 continue;
             }
@@ -411,13 +516,18 @@ impl HttpWsServer {
         }
     }
 
-    /// Advances all HTTP, HTTPS (TLS 1.3), and WebSocket connections, enforcing
+    /// Advances active HTTP, HTTPS (TLS 1.3), and WebSocket connections, enforcing
     /// idle and Slowloris timeouts.
+    ///
+    /// When `scan_listeners` is `false` (for example on ticks with zero non-UDP
+    /// RX packets), idle `TcpState::Listen` sockets are skipped in O(active) via
+    /// `active_mask`.
     #[allow(clippy::too_many_arguments)]
     pub fn poll(
         &mut self,
         sockets: &mut SocketSet<'_>,
         now_ms: u64,
+        scan_listeners: bool,
         num_partitions: usize,
         latest_snapshot_json: &str,
         latest_ws_event_json: &str,
@@ -426,26 +536,51 @@ impl HttpWsServer {
         #[cfg(feature = "qemu-exit")] wal_bench: &mut impl FnMut(usize, usize) -> String,
     ) -> HttpTickEffects {
         let mut effects = HttpTickEffects::default();
-        let mut ws_clients = self.ws_client_count();
-        let static_telemetry = self.static_telemetry;
 
-        for slot in &mut self.slots {
+        // Fast-exit on pure UDP or idle ticks when zero TCP sockets are active.
+        if !scan_listeners && self.active_mask == 0 {
+            return effects;
+        }
+
+        // When new TCP RX frames may have arrived, promote any `Listen` sockets
+        // that accepted a SYN into `active_mask`.
+        if scan_listeners {
+            let mut idle_mask = ((1u64 << self.slots.len()) - 1) & !self.active_mask;
+            while idle_mask != 0 {
+                let idx = idle_mask.trailing_zeros() as usize;
+                idle_mask &= idle_mask - 1;
+                let sock = sockets.get_mut::<tcp::Socket<'_>>(self.slots[idx].handle);
+                if sock.state() != TcpState::Listen {
+                    self.active_mask |= 1u64 << idx;
+                }
+            }
+        }
+
+        let static_telemetry = self.static_telemetry;
+        let mut bits = self.active_mask;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let bit = 1u64 << idx;
+            let slot = &mut self.slots[idx];
             let sock = sockets.get_mut::<tcp::Socket<'_>>(slot.handle);
 
             // Re-arm closed or aborted sockets for fresh incoming connections.
             if !sock.is_open() {
                 if slot.mode == ConnMode::WebSocket {
-                    ws_clients = ws_clients.saturating_sub(1);
+                    self.ws_clients = self.ws_clients.saturating_sub(1);
                 }
                 slot.reset();
                 configure_low_latency_tcp(sock);
                 let _ = sock.listen(slot.port);
+                self.active_mask &= !bit;
                 continue;
             }
 
             // Still waiting in LISTEN state; no active client yet.
             if sock.state() == TcpState::Listen {
                 slot.was_active = false;
+                self.active_mask &= !bit;
                 continue;
             }
 
@@ -519,7 +654,7 @@ impl HttpWsServer {
 
             if tls_failed {
                 if slot.mode == ConnMode::WebSocket {
-                    ws_clients = ws_clients.saturating_sub(1);
+                    self.ws_clients = self.ws_clients.saturating_sub(1);
                 }
                 sock.abort();
                 slot.reset();
@@ -545,7 +680,7 @@ impl HttpWsServer {
             };
             if timed_out {
                 if slot.mode == ConnMode::WebSocket {
-                    ws_clients = ws_clients.saturating_sub(1);
+                    self.ws_clients = self.ws_clients.saturating_sub(1);
                 }
                 self.timed_out_connections = self.timed_out_connections.saturating_add(1);
                 sock.abort();
@@ -594,11 +729,14 @@ impl HttpWsServer {
                                     latest_snapshot_json,
                                     latest_ws_event_json,
                                     &static_telemetry,
+                                    &self.health_prefix,
+                                    &self.health_mid,
+                                    &self.health_tail,
                                     live_telemetry,
                                     self.total_requests_served,
                                     self.tls_requests_served,
                                     self.timed_out_connections,
-                                    ws_clients,
+                                    self.ws_clients,
                                     &mut self.body_scratch,
                                     last_crash_json,
                                     #[cfg(feature = "qemu-exit")]
@@ -606,7 +744,7 @@ impl HttpWsServer {
                                     &mut effects,
                                 );
                                 if !was_ws && slot.mode == ConnMode::WebSocket {
-                                    ws_clients = ws_clients.saturating_add(1);
+                                    self.ws_clients = self.ws_clients.saturating_add(1);
                                 }
                             }
                         }
@@ -636,7 +774,7 @@ impl HttpWsServer {
                                 let close = encode_ws_frame(true, OPCODE_CLOSE, None, &[]);
                                 slot.tx_buf.extend_from_slice(&close);
                                 slot.mode = ConnMode::HttpWriteClose;
-                                ws_clients = ws_clients.saturating_sub(1);
+                                self.ws_clients = self.ws_clients.saturating_sub(1);
                                 break;
                             }
                             OPCODE_TEXT
@@ -681,7 +819,7 @@ impl HttpWsServer {
                 self.tls_scratch.clear();
                 if tls.poll(&mut self.tls_scratch).is_err() {
                     if slot.mode == ConnMode::WebSocket {
-                        ws_clients = ws_clients.saturating_sub(1);
+                        self.ws_clients = self.ws_clients.saturating_sub(1);
                     }
                     sock.abort();
                     slot.reset();
@@ -719,6 +857,8 @@ impl HttpWsServer {
                         }
                         _ => {}
                     }
+                } else {
+                    effects.has_pending_work = true;
                 }
             } else {
                 while slot.tx_off < slot.tx_buf.len() && sock.can_send() {
@@ -752,7 +892,13 @@ impl HttpWsServer {
                         }
                         _ => {}
                     }
+                } else {
+                    effects.has_pending_work = true;
                 }
+            }
+
+            if !slot.rx_buf.is_empty() && slot.mode == ConnMode::HttpRead {
+                effects.has_pending_work = true;
             }
         }
 
@@ -770,6 +916,9 @@ fn handle_http_request(
     latest_snapshot_json: &str,
     latest_ws_event_json: &str,
     static_telemetry: &StaticTelemetry,
+    health_prefix: &str,
+    health_mid: &str,
+    health_tail: &str,
     live_telemetry: &LiveTelemetry<'_>,
     total_reqs_before: u64,
     tls_reqs_before: u64,
@@ -863,9 +1012,12 @@ fn handle_http_request(
         }
         ("GET", "/health") => {
             let tls_reqs_now = tls_reqs_before.saturating_add(u64::from(slot.tls_enabled));
-            format_health_into(
+            format_health_fast(
                 body_scratch,
-                static_telemetry,
+                health_prefix,
+                health_mid,
+                health_tail,
+                static_telemetry.crash_recovered_flag,
                 live_telemetry,
                 tls_reqs_now,
                 timeouts,

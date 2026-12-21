@@ -12,6 +12,22 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SMP_CORES="${1:-4}"
 LABEL_SUFFIX="${2:-baseline}"
 
+# Pin both guests, passt, and loadgen identically to a single local CCD (cores 0..7)
+# on multi-chiplet hosts so cross-CCD fabric migration does not skew sub-20us RTTs.
+# Override with BENCH_CPU_PIN=none to disable pinning.
+BENCH_CPU_PIN="${BENCH_CPU_PIN:-auto}"
+if [[ "$BENCH_CPU_PIN" == "auto" ]] && command -v taskset >/dev/null 2>&1; then
+    if [[ "$(nproc)" -ge 8 ]]; then
+        BENCH_CPU_PIN="0-7"
+    else
+        BENCH_CPU_PIN="none"
+    fi
+fi
+if [[ "$BENCH_CPU_PIN" != "none" && "${_KVM_BENCH_PINNED:-0}" != "1" ]]; then
+    export _KVM_BENCH_PINNED=1
+    exec taskset -c "$BENCH_CPU_PIN" "$0" "$@"
+fi
+
 EFI_BIN="$ROOT_DIR/target/x86_64-unknown-uefi/release/glommio-metal-ticker.efi"
 LOADGEN="$ROOT_DIR/bench/target/release/loadgen"
 LINUX_GUEST_BIN="$ROOT_DIR/bench/target/release/linux_glommio_guest"
