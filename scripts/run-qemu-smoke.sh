@@ -68,8 +68,9 @@ fi
 boot_qemu() {
     local http_port="$1"
     local tls_port="$2"
-    local udp_port="$3"
-    local log_file="$4"
+    local h3_port="$3"
+    local udp_port="$4"
+    local log_file="$5"
 
     qemu-system-x86_64 \
         -machine q35 \
@@ -91,7 +92,7 @@ boot_qemu() {
         -device nvme,drive=nvme0,serial=GLOMMIO-WAL-0 \
         -object rng-random,id=rng0,filename=/dev/urandom \
         -device virtio-rng-pci,rng=rng0,disable-legacy=on \
-        -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${http_port}-:8080,hostfwd=tcp:127.0.0.1:${tls_port}-:8443,hostfwd=udp:127.0.0.1:${udp_port}-:9000" \
+        -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${http_port}-:8080,hostfwd=tcp:127.0.0.1:${tls_port}-:8443,hostfwd=udp:127.0.0.1:${h3_port}-:8443,hostfwd=udp:127.0.0.1:${udp_port}-:9000" \
         -device virtio-net-pci,netdev=net0,disable-legacy=on \
         </dev/null >/dev/null 2>&1 &
     QEMU_PID=$!
@@ -133,11 +134,12 @@ shutdown_qemu() {
 # =========================================================================
 HOST_PORT="$(alloc_port)"
 HOST_TLS_PORT="$(alloc_port)"
+HOST_H3_PORT="$(alloc_udp_port)"
 HOST_UDP_PORT="$(alloc_udp_port)"
 LOG_FILE="$WORK_DIR/serial-boot1.log"
-echo "==> Boot #1 (smp=${SMP_CORES}, http=:${HOST_PORT}->:8080, https=:${HOST_TLS_PORT}->:8443, udp=:${HOST_UDP_PORT}->:9000)"
-boot_qemu "$HOST_PORT" "$HOST_TLS_PORT" "$HOST_UDP_PORT" "$LOG_FILE"
-grep "TLS 1.3 ready" "$LOG_FILE" || true
+echo "==> Boot #1 (smp=${SMP_CORES}, http=:${HOST_PORT}->:8080, https=:${HOST_TLS_PORT}->:8443, h3=udp:${HOST_H3_PORT}->:8443, udp=:${HOST_UDP_PORT}->:9000)"
+boot_qemu "$HOST_PORT" "$HOST_TLS_PORT" "$HOST_H3_PORT" "$HOST_UDP_PORT" "$LOG_FILE"
+grep "TLS 1.3" "$LOG_FILE" || true
 
 echo "==> Checking plaintext HTTP endpoints (:8080)..."
 INDEX_HTML="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT}/")"
@@ -336,6 +338,22 @@ with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
         print(f"    WSS /ws/live -> received encrypted TLS 1.3 snapshot ({plen} bytes)")
 PY
 
+if curl --version | grep -q "HTTP3"; then
+    echo "==> Checking pure-Rust no_std QUIC v1 / HTTP/3 (:8443 UDP via curl --http3-only)..."
+    H3_HEALTH="$(curl --noproxy '*' --http3-only -k -fsS --max-time 8 "https://127.0.0.1:${HOST_H3_PORT}/health")"
+    echo "    HTTP/3 /health -> $H3_HEALTH"
+    grep -q "ok driver=virtio-net" <<<"$H3_HEALTH"
+    grep -q "tls=true" <<<"$H3_HEALTH"
+    H3_BULK_FILE="$WORK_DIR/h3-bulk.bin"
+    curl --noproxy '*' --http3-only -k -fsS --max-time 8 -o "$H3_BULK_FILE" "https://127.0.0.1:${HOST_H3_PORT}/bench/bulk?bytes=16384"
+    python3 - "$H3_BULK_FILE" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read()
+assert len(data) == 16384 and data == b"G" * 16384, len(data)
+print("    HTTP/3 /bench/bulk -> verified 16384-byte payload over QUIC v1")
+PY
+fi
+
 echo "==> Verifying Slowloris HTTP idle timeout eviction..."
 python3 - "$HOST_PORT" <<'PY'
 import socket, sys, time
@@ -399,6 +417,9 @@ grep -q "Watchdog=i6300esb armed" "$LOG_FILE"
 grep -q "I/O topology: mode=${EXPECTED_IO_MODE}, net_q=1" "$LOG_FILE"
 grep -q "cores=${SMP_CORES}, compute_shards=${EXPECTED_SHARDS}, ap_shards=$((SMP_CORES - 1))" "$LOG_FILE"
 grep -q "tls_reqs=[1-9]" "$LOG_FILE"
+if curl --version | grep -q "HTTP3"; then
+    grep -q "h3_reqs=[1-9]" "$LOG_FILE"
+fi
 grep -q "timeouts=[1-9]" "$LOG_FILE"
 grep -q "wdt_pets=[1-9]" "$LOG_FILE"
 grep -q "msix_irqs=[1-9]" "$LOG_FILE"
@@ -413,10 +434,11 @@ grep -qa "slide=1:" "$NVME_IMG"
 # =========================================================================
 HOST_PORT2="$(alloc_port)"
 HOST_TLS_PORT2="$(alloc_port)"
+HOST_H3_PORT2="$(alloc_udp_port)"
 HOST_UDP_PORT2="$(alloc_udp_port)"
 LOG_FILE2="$WORK_DIR/serial-boot2.log"
 echo "==> Boot #2 (Cold Reboot NVMe WAL Recovery + Live W^X #PF Crash Dump, smp=${SMP_CORES})"
-boot_qemu "$HOST_PORT2" "$HOST_TLS_PORT2" "$HOST_UDP_PORT2" "$LOG_FILE2"
+boot_qemu "$HOST_PORT2" "$HOST_TLS_PORT2" "$HOST_H3_PORT2" "$HOST_UDP_PORT2" "$LOG_FILE2"
 
 STATUS_JSON2="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT2}/api/status")"
 python3 - "$STATUS_JSON2" "$BOOT1_REPORTS" <<'PY'
@@ -457,10 +479,11 @@ grep -q "crash dump persisted to NVMe page .*: ok=true" "$LOG_FILE2"
 # =========================================================================
 HOST_PORT3="$(alloc_port)"
 HOST_TLS_PORT3="$(alloc_port)"
+HOST_H3_PORT3="$(alloc_udp_port)"
 HOST_UDP_PORT3="$(alloc_udp_port)"
 LOG_FILE3="$WORK_DIR/serial-boot3.log"
 echo "==> Boot #3 (Cold Reboot NVMe Crash-Dump Recovery Verification, smp=${SMP_CORES})"
-boot_qemu "$HOST_PORT3" "$HOST_TLS_PORT3" "$HOST_UDP_PORT3" "$LOG_FILE3"
+boot_qemu "$HOST_PORT3" "$HOST_TLS_PORT3" "$HOST_H3_PORT3" "$HOST_UDP_PORT3" "$LOG_FILE3"
 
 LAST_CRASH3="$(curl -fsS --max-time 5 "http://127.0.0.1:${HOST_PORT3}/api/last-crash")"
 echo "    GET /api/last-crash (Boot #3) -> $LAST_CRASH3"

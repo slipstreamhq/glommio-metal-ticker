@@ -12,22 +12,29 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     io::{Read as _, Write as _},
+    net::SocketAddr,
     rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use futures_lite::{AsyncReadExt as _, AsyncWriteExt as _};
+use bytes::BytesMut;
+use futures_lite::{AsyncReadExt as _, AsyncWriteExt as _, future};
 use glommio::{
     LocalExecutorPoolBuilder, PoolPlacement,
     io::DmaFile,
     net::{TcpListener, TcpStream, UdpSocket},
 };
 use journal_core::{DEFAULT_MAX_FRAME_BYTES, encode_event_frame, encode_segment_header};
+use quic_core::{
+    h3::{decode_qpack_header_block, encode_qpack_header_block},
+    varint::{decode_varint, push_varint},
+};
 use rustls::{
     ServerConfig, ServerConnection,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
@@ -42,10 +49,11 @@ static BULK_BENCH_PAYLOAD: [u8; 16_384] = [b'G'; 16_384];
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static HTTP_REQS: AtomicU64 = AtomicU64::new(0);
 static TLS_REQS: AtomicU64 = AtomicU64::new(0);
+static H3_REQS: AtomicU64 = AtomicU64::new(0);
 static UDP_REQS: AtomicU64 = AtomicU64::new(0);
 
 #[allow(deprecated)]
-fn build_tls_config() -> Arc<ServerConfig> {
+fn build_tls_and_quic_configs() -> (Arc<ServerConfig>, Arc<quinn_proto::ServerConfig>) {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let key_pair =
         rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("generate ed25519 key");
@@ -59,15 +67,38 @@ fn build_tls_config() -> Arc<ServerConfig> {
         .self_signed(&key_pair)
         .expect("self-signed ed25519 cert");
     let cert_der = CertificateDer::from(cert.der().to_vec());
-    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
-    let mut cfg = ServerConfig::builder_with_provider(provider)
+    let pkcs8_bytes = key_pair.serialize_der();
+
+    let mut cfg = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("TLS 1.3 protocol version")
         .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
+        .with_single_cert(
+            vec![cert_der.clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_bytes.clone())),
+        )
         .expect("build rustls ServerConfig");
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Arc::new(cfg)
+
+    let mut h3_tls = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert_der],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_bytes)),
+        )
+        .expect("build H3 rustls ServerConfig");
+    h3_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic_crypto = quinn_proto::crypto::rustls::QuicServerConfig::try_from(h3_tls)
+        .expect("build QuicServerConfig");
+    let mut quic_srv = quinn_proto::ServerConfig::with_crypto(Arc::new(quic_crypto));
+    let mut tp = quinn_proto::TransportConfig::default();
+    tp.max_concurrent_bidi_streams(128u32.into());
+    tp.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
+    quic_srv.transport_config(Arc::new(tp));
+
+    (Arc::new(cfg), Arc::new(quic_srv))
 }
 
 fn parse_query_usize(raw_path: &str, key: &str, default: usize) -> usize {
@@ -391,28 +422,242 @@ async fn handle_tls_conn(mut stream: TcpStream, tls_cfg: Arc<ServerConfig>, core
     }
 }
 
+fn parse_h3_request_path(raw: &[u8]) -> Option<String> {
+    let mut off = 0usize;
+    while off < raw.len() {
+        let (fty, n1) = decode_varint(&raw[off..]).ok()?;
+        off += n1;
+        let (flen, n2) = decode_varint(&raw[off..]).ok()?;
+        off += n2;
+        let flen = flen as usize;
+        if off + flen > raw.len() {
+            return None;
+        }
+        let payload = &raw[off..off + flen];
+        off += flen;
+        if fty == 0x01 {
+            let hdrs = decode_qpack_header_block(payload).ok()?;
+            for h in hdrs {
+                if h.name == ":path" {
+                    return Some(h.value);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn encode_h3_response_frames(ctype: &str, body: &[u8]) -> Vec<u8> {
+    let hdr_block = encode_qpack_header_block(&[(":status", "200"), ("content-type", ctype)]);
+    let mut out = Vec::with_capacity(hdr_block.len() + body.len() + 16);
+    let _ = push_varint(&mut out, 0x01); // HEADERS
+    let _ = push_varint(&mut out, hdr_block.len() as u64);
+    out.extend_from_slice(&hdr_block);
+    let _ = push_varint(&mut out, 0x00); // DATA
+    let _ = push_varint(&mut out, body.len() as u64);
+    out.extend_from_slice(body);
+    out
+}
+
+struct QuicConnEntry {
+    peer: SocketAddr,
+    conn: quinn_proto::Connection,
+    ctrl_sent: bool,
+    uni_streams: Vec<quinn_proto::StreamId>,
+    bidi_rx: HashMap<quinn_proto::StreamId, Vec<u8>>,
+}
+
+async fn run_h3_server_shard(
+    sock: UdpSocket,
+    quic_cfg: Arc<quinn_proto::ServerConfig>,
+    cores: usize,
+) {
+    let mut ep = quinn_proto::Endpoint::new(
+        Arc::new(quinn_proto::EndpointConfig::default()),
+        Some(quic_cfg),
+        false,
+        None,
+    );
+    let mut conns: HashMap<quinn_proto::ConnectionHandle, QuicConnEntry> = HashMap::new();
+    let mut rx_buf = [0u8; 2048];
+    let mut tx_buf = Vec::with_capacity(2048);
+    let mut resp_buf = Vec::with_capacity(2048);
+
+    while !SHUTDOWN.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        let next_dl = conns
+            .values_mut()
+            .filter_map(|e| e.conn.poll_timeout())
+            .min()
+            .map(|t| t.saturating_duration_since(now))
+            .unwrap_or(Duration::from_millis(50))
+            .clamp(Duration::from_micros(200), Duration::from_millis(50));
+
+        let rx_res = future::or(async { Some(sock.recv_from(&mut rx_buf).await) }, async {
+            glommio::timer::sleep(next_dl).await;
+            None
+        })
+        .await;
+
+        let now = Instant::now();
+        if let Some(Ok((n, peer))) = rx_res {
+            resp_buf.clear();
+            if let Some(ev) = ep.handle(
+                now,
+                peer,
+                None,
+                None,
+                BytesMut::from(&rx_buf[..n]),
+                &mut resp_buf,
+            ) {
+                match ev {
+                    quinn_proto::DatagramEvent::NewConnection(inc) => {
+                        resp_buf.clear();
+                        if let Ok((ch, conn)) = ep.accept(inc, now, &mut resp_buf, None) {
+                            conns.insert(
+                                ch,
+                                QuicConnEntry {
+                                    peer,
+                                    conn,
+                                    ctrl_sent: false,
+                                    uni_streams: Vec::new(),
+                                    bidi_rx: HashMap::new(),
+                                },
+                            );
+                        }
+                    }
+                    quinn_proto::DatagramEvent::ConnectionEvent(ch, ce) => {
+                        if let Some(entry) = conns.get_mut(&ch) {
+                            entry.peer = peer;
+                            entry.conn.handle_event(ce);
+                        }
+                    }
+                    quinn_proto::DatagramEvent::Response(tx) => {
+                        let _ = sock.send_to(&resp_buf[..tx.size], tx.destination).await;
+                    }
+                }
+            }
+        }
+
+        // Drive timers, HTTP/3 streams, and outbound datagrams for all active connections.
+        let mut closed = Vec::new();
+        for (&ch, entry) in &mut conns {
+            entry.conn.handle_timeout(now);
+            while let Some(ev) = entry.conn.poll_endpoint_events() {
+                if let Some(ce) = ep.handle_event(ch, ev) {
+                    entry.conn.handle_event(ce);
+                }
+            }
+            while let Some(_ev) = entry.conn.poll() {}
+
+            if !entry.conn.is_handshaking() && !entry.ctrl_sent {
+                entry.ctrl_sent = true;
+                if let Some(ctrl) = entry.conn.streams().open(quinn_proto::Dir::Uni) {
+                    let _ = entry.conn.send_stream(ctrl).write(&[0x00, 0x04, 0x00]);
+                }
+            }
+
+            while let Some(u) = entry.conn.streams().accept(quinn_proto::Dir::Uni) {
+                entry.uni_streams.push(u);
+            }
+            for &u in &entry.uni_streams {
+                if let Ok(mut chunks) = entry.conn.recv_stream(u).read(true) {
+                    while let Ok(Some(_)) = chunks.next(4096) {}
+                }
+            }
+
+            while let Some(sid) = entry.conn.streams().accept(quinn_proto::Dir::Bi) {
+                entry.bidi_rx.entry(sid).or_default();
+            }
+
+            let mut done_streams = Vec::new();
+            for (&sid, buf) in &mut entry.bidi_rx {
+                if let Ok(mut chunks) = entry.conn.recv_stream(sid).read(true) {
+                    loop {
+                        match chunks.next(4096) {
+                            Ok(Some(ch_data)) => buf.extend_from_slice(&ch_data.bytes),
+                            Ok(None) => {
+                                done_streams.push(sid);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+            for sid in done_streams {
+                if let Some(req_bytes) = entry.bidi_rx.remove(&sid) {
+                    let raw_path = parse_h3_request_path(&req_bytes).unwrap_or_else(|| "/".into());
+                    let route = raw_path.split('?').next().unwrap_or(raw_path.as_str());
+                    H3_REQS.fetch_add(1, Ordering::Relaxed);
+                    let resp_wire = if route == "/bench/bulk" {
+                        let bytes = parse_query_usize(&raw_path, "bytes", BULK_BENCH_PAYLOAD.len())
+                            .clamp(1, BULK_BENCH_PAYLOAD.len());
+                        encode_h3_response_frames(
+                            "application/octet-stream",
+                            &BULK_BENCH_PAYLOAD[..bytes],
+                        )
+                    } else {
+                        let body = make_health_body(cores);
+                        encode_h3_response_frames("text/plain", body.as_bytes())
+                    };
+                    let mut ss = entry.conn.send_stream(sid);
+                    let mut off = 0;
+                    while off < resp_wire.len() {
+                        match ss.write(&resp_wire[off..]) {
+                            Ok(w) if w > 0 => off += w,
+                            _ => break,
+                        }
+                    }
+                    let _ = ss.finish();
+                }
+            }
+
+            loop {
+                tx_buf.clear();
+                let Some(_) = entry.conn.poll_transmit(now, 1, &mut tx_buf) else {
+                    break;
+                };
+                let _ = sock.send_to(&tx_buf, entry.peer).await;
+            }
+
+            if entry.conn.is_drained() {
+                closed.push(ch);
+            }
+        }
+        for ch in closed {
+            conns.remove(&ch);
+        }
+    }
+}
+
 fn main() {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let tls_cfg = build_tls_config();
+    let (tls_cfg, quic_cfg) = build_tls_and_quic_configs();
 
     let handles = LocalExecutorPoolBuilder::new(PoolPlacement::MaxSpread(cores, None))
         .on_all_shards(move || {
             let tls_cfg = Arc::clone(&tls_cfg);
+            let quic_cfg = Arc::clone(&quic_cfg);
             async move {
                 let shard_id = glommio::executor().id();
                 let wal_file: Rc<RefCell<Option<Rc<DmaFile>>>> = Rc::new(RefCell::new(None));
 
                 let http_listener = TcpListener::bind(LISTEN_HTTP).expect("bind HTTP :8080");
                 let tls_listener = TcpListener::bind(LISTEN_TLS).expect("bind TLS :8443");
+                let h3_sock = UdpSocket::bind(LISTEN_TLS).expect("bind QUIC/H3 UDP :8443");
                 let udp_sock = UdpSocket::bind(LISTEN_UDP).expect("bind UDP :9000");
 
                 if shard_id == 0 {
                     println!(
-                        "[linux-glommio] READY http://10.0.2.15:8080/ https://10.0.2.15:8443/ udp://10.0.2.15:9000 (cores={cores}, engine=glommio-io_uring)"
+                        "[linux-glommio] READY http://10.0.2.15:8080/ https://10.0.2.15:8443/ h3://10.0.2.15:8443/ udp://10.0.2.15:9000 (cores={cores}, engine=glommio-io_uring)"
                     );
                 }
+
+                // QUIC/HTTP3 UDP :8443 task (`quinn-proto` + `rustls`/`ring` over Glommio io_uring UDP)
+                let h3_task = glommio::spawn_local(run_h3_server_shard(h3_sock, quic_cfg, cores));
 
                 // UDP :9000 task
                 let udp_task = glommio::spawn_local(async move {
@@ -471,12 +716,13 @@ fn main() {
                     glommio::timer::sleep(std::time::Duration::from_millis(50)).await;
                 }
                 glommio::timer::sleep(std::time::Duration::from_millis(50)).await;
-                drop((udp_task, tls_task, http_task));
+                drop((udp_task, h3_task, tls_task, http_task));
                 if shard_id == 0 {
                     println!(
-                        "[linux-glommio] shutdown summary: cores={cores}, http_reqs={}, tls_reqs={}, udp_rx={}",
+                        "[linux-glommio] shutdown summary: cores={cores}, http_reqs={}, tls_reqs={}, h3_reqs={}, udp_rx={}",
                         HTTP_REQS.load(Ordering::Relaxed),
                         TLS_REQS.load(Ordering::Relaxed),
+                        H3_REQS.load(Ordering::Relaxed),
                         UDP_REQS.load(Ordering::Relaxed),
                     );
                     std::process::exit(0);

@@ -3,7 +3,7 @@
 
 use std::{
     io::Write as _,
-    net::{TcpStream, UdpSocket},
+    net::{SocketAddr, TcpStream, UdpSocket},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -12,6 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::BytesMut;
+use quic_core::{
+    h3::{decode_qpack_header_block, encode_qpack_header_block},
+    varint::{decode_varint, push_varint},
+};
 use rustls::{
     ClientConfig, ClientConnection, StreamOwned,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -392,6 +397,346 @@ fn bench_udp(host: &str, port: u16, conc: usize, total_reqs: usize) -> Stats {
     summarize(all, t0.elapsed(), 0)
 }
 
+#[allow(deprecated)]
+fn build_h3_quinn_client_cfg() -> quinn_proto::ClientConfig {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_cli = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoCertVerify))
+        .with_no_client_auth();
+    tls_cli.alpn_protocols = vec![b"h3".to_vec()];
+    let quic_crypto = quinn_proto::crypto::rustls::QuicClientConfig::try_from(tls_cli)
+        .expect("quinn client crypto");
+    let mut cfg = quinn_proto::ClientConfig::new(Arc::new(quic_crypto));
+    let mut tp = quinn_proto::TransportConfig::default();
+    tp.max_concurrent_bidi_streams(128u32.into());
+    tp.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
+    cfg.transport_config(Arc::new(tp));
+    cfg
+}
+
+fn encode_h3_request_frame(path: &str) -> Vec<u8> {
+    let hdr_block = encode_qpack_header_block(&[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "glommio-metal-ticker.local:8443"),
+        (":path", path),
+    ]);
+    let mut out = Vec::with_capacity(hdr_block.len() + 8);
+    let _ = push_varint(&mut out, 0x01); // H3 HEADERS
+    let _ = push_varint(&mut out, hdr_block.len() as u64);
+    out.extend_from_slice(&hdr_block);
+    out
+}
+
+fn decode_h3_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let mut off = 0usize;
+    let mut status = 0u16;
+    let mut body = Vec::new();
+    while off < raw.len() {
+        let (fty, n1) = decode_varint(&raw[off..]).map_err(|e| format!("h3 fty: {e:?}"))?;
+        off += n1;
+        let (flen, n2) = decode_varint(&raw[off..]).map_err(|e| format!("h3 flen: {e:?}"))?;
+        off += n2;
+        let flen = flen as usize;
+        if off + flen > raw.len() {
+            return Err(format!(
+                "truncated h3 frame {fty} ({flen} > {})",
+                raw.len() - off
+            ));
+        }
+        let payload = &raw[off..off + flen];
+        off += flen;
+        match fty {
+            0x01 => {
+                let hdrs = decode_qpack_header_block(payload)
+                    .map_err(|e| format!("qpack decode: {e:?}"))?;
+                for h in hdrs {
+                    if h.name == ":status" {
+                        status = h.value.parse().unwrap_or(0);
+                    }
+                }
+            }
+            0x00 => body.extend_from_slice(payload),
+            _ => {}
+        }
+    }
+    Ok((status, body))
+}
+
+struct H3Client {
+    sock: UdpSocket,
+    ep: quinn_proto::Endpoint,
+    ch: quinn_proto::ConnectionHandle,
+    conn: quinn_proto::Connection,
+    remote: SocketAddr,
+    tx_buf: Vec<u8>,
+    rx_buf: [u8; 2048],
+    uni_streams: Vec<quinn_proto::StreamId>,
+}
+
+impl H3Client {
+    fn connect(remote: SocketAddr) -> Result<Self, String> {
+        let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("udp bind: {e}"))?;
+        sock.connect(remote)
+            .map_err(|e| format!("udp connect: {e}"))?;
+        let mut ep = quinn_proto::Endpoint::new(
+            Arc::new(quinn_proto::EndpointConfig::default()),
+            None,
+            false,
+            None,
+        );
+        let cfg = build_h3_quinn_client_cfg();
+        let (ch, conn) = ep
+            .connect(Instant::now(), cfg, remote, "glommio-metal-ticker.local")
+            .map_err(|e| format!("quinn connect: {e}"))?;
+        let mut cli = Self {
+            sock,
+            ep,
+            ch,
+            conn,
+            remote,
+            tx_buf: Vec::with_capacity(2048),
+            rx_buf: [0u8; 2048],
+            uni_streams: Vec::new(),
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cli.conn.is_handshaking() {
+            if Instant::now() > deadline {
+                return Err("QUIC handshake timed out".into());
+            }
+            cli.step_io()?;
+        }
+
+        // Open HTTP/3 client control stream (type=0x00, empty SETTINGS frame 0x04,0x00).
+        if let Some(ctrl) = cli.conn.streams().open(quinn_proto::Dir::Uni) {
+            let _ = cli.conn.send_stream(ctrl).write(&[0x00, 0x04, 0x00]);
+        }
+        cli.flush_tx()?;
+        Ok(cli)
+    }
+
+    fn flush_tx(&mut self) -> Result<(), String> {
+        let now = Instant::now();
+        while let Some(ev) = self.conn.poll_endpoint_events() {
+            if let Some(ce) = self.ep.handle_event(self.ch, ev) {
+                self.conn.handle_event(ce);
+            }
+        }
+        while let Some(_ev) = self.conn.poll() {}
+        loop {
+            self.tx_buf.clear();
+            let Some(_) = self.conn.poll_transmit(now, 1, &mut self.tx_buf) else {
+                break;
+            };
+            self.sock
+                .send(&self.tx_buf)
+                .map_err(|e| format!("udp send: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn step_io(&mut self) -> Result<(), String> {
+        self.flush_tx()?;
+        let now = Instant::now();
+        let wait = self
+            .conn
+            .poll_timeout()
+            .map(|t| t.saturating_duration_since(now))
+            .unwrap_or(Duration::from_millis(20))
+            .clamp(Duration::from_micros(200), Duration::from_millis(20));
+        let _ = self.sock.set_read_timeout(Some(wait));
+        match self.sock.recv(&mut self.rx_buf) {
+            Ok(n) => {
+                let rx_now = Instant::now();
+                let mut resp = Vec::new();
+                if let Some(quinn_proto::DatagramEvent::ConnectionEvent(_, ce)) = self.ep.handle(
+                    rx_now,
+                    self.remote,
+                    None,
+                    None,
+                    BytesMut::from(&self.rx_buf[..n]),
+                    &mut resp,
+                ) {
+                    self.conn.handle_event(ce);
+                }
+                // Drain any additional buffered UDP datagrams non-blocking.
+                let _ = self.sock.set_nonblocking(true);
+                while let Ok(m) = self.sock.recv(&mut self.rx_buf) {
+                    let rx_now = Instant::now();
+                    resp.clear();
+                    if let Some(quinn_proto::DatagramEvent::ConnectionEvent(_, ce)) =
+                        self.ep.handle(
+                            rx_now,
+                            self.remote,
+                            None,
+                            None,
+                            BytesMut::from(&self.rx_buf[..m]),
+                            &mut resp,
+                        )
+                    {
+                        self.conn.handle_event(ce);
+                    }
+                }
+                let _ = self.sock.set_nonblocking(false);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                self.conn.handle_timeout(Instant::now());
+            }
+            Err(e) => return Err(format!("udp recv: {e}")),
+        }
+        self.flush_tx()?;
+        // Drain server uni streams (control / QPACK) so receive windows stay open.
+        while let Some(u) = self.conn.streams().accept(quinn_proto::Dir::Uni) {
+            self.uni_streams.push(u);
+        }
+        for &u in &self.uni_streams {
+            if let Ok(mut chunks) = self.conn.recv_stream(u).read(true) {
+                while let Ok(Some(_)) = chunks.next(4096) {}
+            }
+        }
+        Ok(())
+    }
+
+    fn get(&mut self, req_frame: &[u8]) -> Result<Vec<u8>, String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let sid = loop {
+            if let Some(id) = self.conn.streams().open(quinn_proto::Dir::Bi) {
+                break id;
+            }
+            if Instant::now() > deadline {
+                return Err("timed out waiting for MAX_STREAMS".into());
+            }
+            self.step_io()?;
+        };
+        {
+            let mut ss = self.conn.send_stream(sid);
+            let mut off = 0;
+            while off < req_frame.len() {
+                off += ss
+                    .write(&req_frame[off..])
+                    .map_err(|e| format!("h3 write: {e}"))?;
+            }
+            ss.finish().map_err(|e| format!("h3 finish: {e}"))?;
+        }
+        self.flush_tx()?;
+
+        let mut raw_resp = Vec::with_capacity(1024);
+        loop {
+            let mut finished = false;
+            if let Ok(mut chunks) = self.conn.recv_stream(sid).read(true) {
+                loop {
+                    match chunks.next(8192) {
+                        Ok(Some(ch)) => raw_resp.extend_from_slice(&ch.bytes),
+                        Ok(None) => {
+                            finished = true;
+                            break;
+                        }
+                        Err(quinn_proto::ReadError::Blocked) => break,
+                        Err(e) => return Err(format!("h3 read: {e}")),
+                    }
+                }
+            }
+            if finished {
+                break;
+            }
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "h3 response timed out (got {} bytes on {sid:?})",
+                    raw_resp.len()
+                ));
+            }
+            self.step_io()?;
+        }
+        let (status, body) = decode_h3_response(&raw_resp)?;
+        if status != 200 {
+            return Err(format!("unexpected H3 status {status}"));
+        }
+        Ok(body)
+    }
+
+    fn close(mut self) {
+        self.conn.close(
+            Instant::now(),
+            0u32.into(),
+            bytes::Bytes::from_static(b"done"),
+        );
+        let _ = self.flush_tx();
+    }
+}
+
+fn bench_h3_handshakes(host: &str, port: u16, count: usize) -> Stats {
+    let remote: SocketAddr = format!("{host}:{port}").parse().expect("h3 SocketAddr");
+    let req = encode_h3_request_frame("/health");
+    let mut lats = Vec::with_capacity(count);
+    let t0 = Instant::now();
+    for _ in 0..count {
+        let s0 = Instant::now();
+        let mut cli = H3Client::connect(remote).expect("h3 handshake connect");
+        let body = cli.get(&req).expect("h3 handshake GET /health");
+        assert!(body.len() >= 32, "short H3 /health: {}", body.len());
+        lats.push(s0.elapsed().as_micros() as u64);
+        cli.close();
+    }
+    summarize(lats, t0.elapsed(), 0)
+}
+
+fn bench_h3_keepalive_path(
+    host: &str,
+    port: u16,
+    path: &str,
+    conc: usize,
+    total_reqs: usize,
+    expected_min_body: usize,
+) -> Stats {
+    let remote: SocketAddr = format!("{host}:{port}").parse().expect("h3 SocketAddr");
+    let req = Arc::new(encode_h3_request_frame(path));
+    let per_worker = total_reqs / conc.max(1);
+    let reconnects = Arc::new(AtomicU64::new(0));
+
+    let t0 = Instant::now();
+    let mut threads = Vec::with_capacity(conc);
+    for _ in 0..conc {
+        let req = Arc::clone(&req);
+        let reconnects = Arc::clone(&reconnects);
+        threads.push(thread::spawn(move || {
+            let mut lats = Vec::with_capacity(per_worker);
+            let mut cli = H3Client::connect(remote).expect("h3 ka connect");
+            for _ in 0..per_worker {
+                let s0 = Instant::now();
+                let body = match cli.get(&req) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        reconnects.fetch_add(1, Ordering::Relaxed);
+                        cli = H3Client::connect(remote).expect("h3 ka reconnect");
+                        cli.get(&req).expect("h3 ka retry GET")
+                    }
+                };
+                assert!(
+                    body.len() >= expected_min_body,
+                    "short H3 body ({} < {expected_min_body})",
+                    body.len()
+                );
+                lats.push(s0.elapsed().as_micros() as u64);
+            }
+            cli.close();
+            lats
+        }));
+    }
+
+    let mut all = Vec::with_capacity(total_reqs);
+    for t in threads {
+        all.extend(t.join().unwrap());
+    }
+    summarize(all, t0.elapsed(), reconnects.load(Ordering::Relaxed))
+}
+
 fn http_get_body(host: &str, port: u16, path: &str) -> String {
     let mut s = TcpStream::connect(format!("{host}:{port}")).expect("wal bench connect");
     let _ = s.set_nodelay(true);
@@ -430,6 +775,9 @@ fn main() {
     let tls_port: u16 = args[3].parse().expect("tls_port");
     let udp_port: u16 = args[4].parse().expect("udp_port");
     let host = args.get(5).map_or("127.0.0.1", String::as_str);
+    let h3_port: u16 = args
+        .get(6)
+        .map_or(tls_port, |s| s.parse().expect("h3_port"));
 
     println!("=== KVM Benchmark: {label} ===");
     // Warmup
@@ -459,6 +807,19 @@ fn main() {
     let (tls_bulk_c4, _) =
         bench_tls_keepalive_path(host, tls_port, "/bench/bulk?bytes=16384", 4, 800, 16_384);
     print_row_bulk("tls13_bulk_16k_c4", &tls_bulk_c4, 16_384, &tls_cipher);
+
+    let h3_hs = bench_h3_handshakes(host, h3_port, 40);
+    print_row("h3_handshake_c1", &h3_hs);
+    let h3_ka_c1 = bench_h3_keepalive_path(host, h3_port, "/health", 1, 400, 32);
+    print_row("h3_keepalive_c1", &h3_ka_c1);
+    let h3_ka_c4 = bench_h3_keepalive_path(host, h3_port, "/health", 4, 800, 32);
+    print_row("h3_keepalive_c4", &h3_ka_c4);
+    let h3_bulk_c1 =
+        bench_h3_keepalive_path(host, h3_port, "/bench/bulk?bytes=16384", 1, 400, 16_384);
+    print_row_bulk("h3_bulk_16k_c1", &h3_bulk_c1, 16_384, "QUICv1/h3");
+    let h3_bulk_c4 =
+        bench_h3_keepalive_path(host, h3_port, "/bench/bulk?bytes=16384", 4, 800, 16_384);
+    print_row_bulk("h3_bulk_16k_c4", &h3_bulk_c4, 16_384, "QUICv1/h3");
 
     let u_seq = bench_udp(host, udp_port, 1, 3000);
     print_row("udp_ping_c1", &u_seq);

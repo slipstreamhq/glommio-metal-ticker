@@ -19,6 +19,7 @@
 
 extern crate alloc;
 
+mod h3_server;
 mod http_ws;
 mod ticker;
 
@@ -64,6 +65,7 @@ use journal_core::{
 };
 
 use crate::{
+    h3_server::H3Server,
     http_ws::{
         HttpWsServer, LISTEN_PORT, LiveTelemetry, StaticTelemetry, TLS_LISTEN_PORT,
         format_health_into,
@@ -523,6 +525,7 @@ struct RssWorkerStats {
     msix_irqs: AtomicU64,
     tx_drops: AtomicU64,
     tls_reqs: AtomicU64,
+    h3_reqs: AtomicU64,
     udp_rx: AtomicU64,
     timeouts: AtomicU64,
 }
@@ -536,6 +539,7 @@ impl RssWorkerStats {
             msix_irqs: AtomicU64::new(0),
             tx_drops: AtomicU64::new(0),
             tls_reqs: AtomicU64::new(0),
+            h3_reqs: AtomicU64::new(0),
             udp_rx: AtomicU64::new(0),
             timeouts: AtomicU64::new(0),
         }
@@ -549,6 +553,8 @@ struct TickerShared {
     timeouts: ConnTimeoutConfig,
     static_telemetry: StaticTelemetry,
     tls_config: Arc<ServerConfig>,
+    quic_cert_der: Vec<u8>,
+    quic_key_der: Vec<u8>,
     last_crash_json: String,
     stop_rss_workers: AtomicBool,
     shutdown_requested: AtomicBool,
@@ -576,6 +582,14 @@ async fn rss_net_worker_task(
     let io_mode = shared.io_mode;
     let mut udp = MetalUdpSocket::bind(stack.sockets_mut(), UDP_QUOTE_PORT, 64, 64)
         .expect("bind AP RSS UDP :9000");
+    let mut h3_server = H3Server::bind(
+        stack.sockets_mut(),
+        shard_idx as u8,
+        128,
+        shared.quic_cert_der.clone(),
+        &shared.quic_key_der,
+        shared.static_telemetry,
+    );
     let mut server = HttpWsServer::with_slot_counts(
         stack.sockets_mut(),
         Some(Arc::clone(&shared.tls_config)),
@@ -674,7 +688,18 @@ async fn rss_net_worker_task(
             wal_max_write_us: 0,
             trades_total: 0,
         };
-        let scan_listeners = rx_delta > udp_rx_delta;
+        let now_us = now().as_nanos() / 1_000;
+        let (h3_rx, h3_tx) = h3_server.poll(
+            stack.sockets_mut(),
+            now_us,
+            &live,
+            server.tls_requests_served(),
+            server.timed_out_connections(),
+            server.ws_client_count(),
+            &empty_snap,
+        );
+        let had_h3 = h3_rx > 0 || h3_tx > 0;
+        let scan_listeners = rx_delta > udp_rx_delta + h3_rx as u64;
         let fx = server.poll(
             stack.sockets_mut(),
             wall_ms,
@@ -696,12 +721,18 @@ async fn rss_net_worker_task(
             || polled.socket_changed
             || flush_changed
             || had_udp
+            || had_h3
             || fx.has_pending_work
             || polled.ip_change.is_some()
         {
             yield_now().await;
         } else {
-            stack.wait_for_activity(Duration::from_millis(5)).await;
+            let mut wait_budget = Duration::from_millis(5);
+            let now_us = now().as_nanos() / 1_000;
+            if let Some(dl) = h3_server.next_timeout_us(now_us) {
+                wait_budget = wait_budget.min(Duration::from_micros(dl.saturating_sub(now_us)));
+            }
+            stack.wait_for_activity(wait_budget).await;
         }
     }
 
@@ -714,6 +745,8 @@ async fn rss_net_worker_task(
         st.tx_drops.store(stack.tx_drops(), Ordering::Release);
         st.tls_reqs
             .store(server.tls_requests_served(), Ordering::Release);
+        st.h3_reqs
+            .store(h3_server.requests_served(), Ordering::Release);
         st.udp_rx.store(udp.rx_datagrams(), Ordering::Release);
         st.timeouts
             .store(server.timed_out_connections(), Ordering::Release);
@@ -943,6 +976,8 @@ pub unsafe extern "efiapi" fn efi_main(
         "glommio-metal-ticker.local",
         &[[127, 0, 0, 1], [10, 0, 2, 15]],
     );
+    let quic_cert_der = cert_der.to_vec();
+    let quic_key_der = key_der.secret_der().to_vec();
     let tls_cfg = build_tls13_server_config(
         vec![cert_der],
         key_der,
@@ -951,7 +986,7 @@ pub unsafe extern "efiapi" fn efi_main(
     .expect("build pure-Rust no_std TLS 1.3 ServerConfig");
     let _ = writeln!(
         serial,
-        "[metal-ticker] TLS 1.3 ready on :{TLS_LISTEN_PORT} (hw={crypto_caps}, preferred={tls_preferred}, Ed25519 + X25519)"
+        "[metal-ticker] TLS 1.3 + QUIC/HTTP3 ready on tcp+udp :{TLS_LISTEN_PORT} (hw={crypto_caps}, preferred={tls_preferred}, Ed25519 + X25519)"
     );
 
     // Check reserved crash-dump sector (final 4 KiB block page) before WAL recovery.
@@ -1021,6 +1056,14 @@ pub unsafe extern "efiapi" fn efi_main(
         net.sockets_mut(),
         Some(Arc::clone(&tls_cfg)),
         timeouts,
+        static_telemetry,
+    );
+    let mut h3_server = H3Server::bind(
+        net.sockets_mut(),
+        0,
+        128,
+        quic_cert_der.clone(),
+        &quic_key_der,
         static_telemetry,
     );
 
@@ -1095,6 +1138,8 @@ pub unsafe extern "efiapi" fn efi_main(
         timeouts,
         static_telemetry,
         tls_config: tls_cfg,
+        quic_cert_der,
+        quic_key_der,
         last_crash_json: last_crash_json.clone(),
         stop_rss_workers: AtomicBool::new(false),
         shutdown_requested: AtomicBool::new(false),
@@ -1110,6 +1155,7 @@ pub unsafe extern "efiapi" fn efi_main(
         final_tx_drops,
         final_msix_irqs,
         final_tls_reqs,
+        final_h3_reqs,
         final_timeouts,
         final_wdt_pets,
         final_udp_rx,
@@ -1357,8 +1403,9 @@ pub unsafe extern "efiapi" fn efi_main(
                     }
                 }
 
-                // 2b. Zero-alloc counter snapshot + HTTP/HTTPS/WS keep-alive poll
-                //     (`/health` and `/metrics` are lazily formatted only on request).
+                // 2b. Zero-alloc counter snapshot + HTTP/3 (QUIC v1 UDP :8443) +
+                //     HTTP/HTTPS/WS keep-alive poll (`/health` and `/metrics` are
+                //     lazily formatted only on request).
                 let live_telemetry = LiveTelemetry {
                     ip: &leased_ip_str,
                     uptime_ms,
@@ -1378,8 +1425,19 @@ pub unsafe extern "efiapi" fn efi_main(
                     wal_max_write_us: wal.max_write_us,
                     trades_total: coord.trades_generated + coord.trades_injected,
                 };
+                let now_us = now().as_nanos() / 1_000;
+                let (h3_rx, h3_tx) = h3_server.poll(
+                    net.sockets_mut(),
+                    now_us,
+                    &live_telemetry,
+                    server.tls_requests_served(),
+                    server.timed_out_connections(),
+                    server.ws_client_count(),
+                    &latest_snap_json,
+                );
+                let had_h3 = h3_rx > 0 || h3_tx > 0;
                 // Only scan idle `TcpState::Listen` slots if non-UDP Ethernet frames arrived.
-                let scan_listeners = rx_delta > udp_rx_delta;
+                let scan_listeners = rx_delta > udp_rx_delta + h3_rx as u64;
                 let fx = server.poll(
                     net.sockets_mut(),
                     wall_ms,
@@ -1479,6 +1537,7 @@ pub unsafe extern "efiapi" fn efi_main(
                         net.tx_drops(),
                         net.irq_count(),
                         server.tls_requests_served(),
+                        h3_server.requests_served(),
                         server.timed_out_connections(),
                         wdt_pets,
                         udp.rx_datagrams(),
@@ -1491,6 +1550,7 @@ pub unsafe extern "efiapi" fn efi_main(
                 if net.has_rx_pending()
                     || polled.socket_changed
                     || flush_changed
+                    || had_h3
                     || had_injected_trades
                     || fx.has_pending_work
                     || polled.ip_change.is_some()
@@ -1502,6 +1562,10 @@ pub unsafe extern "efiapi" fn efi_main(
                     let next_slide_ms =
                         SLIDE_MS.saturating_sub(flush_ms.saturating_sub(last_slide_ms));
                     let mut budget = Duration::from_millis(next_trade_ms.min(next_slide_ms));
+                    let now_us = now().as_nanos() / 1_000;
+                    if let Some(dl) = h3_server.next_timeout_us(now_us) {
+                        budget = budget.min(Duration::from_micros(dl.saturating_sub(now_us)));
+                    }
                     if shutdown_at_ms.is_some() {
                         budget = budget.min(Duration::from_millis(5));
                     }
@@ -1527,6 +1591,7 @@ pub unsafe extern "efiapi" fn efi_main(
     let mut total_msix_irqs = final_msix_irqs;
     let mut total_tx_drops = final_tx_drops;
     let mut total_tls_reqs = final_tls_reqs;
+    let mut total_h3_reqs = final_h3_reqs;
     let mut total_udp_rx = final_udp_rx;
     let mut total_timeouts = final_timeouts;
     for st in &shared.rss_stats {
@@ -1536,6 +1601,7 @@ pub unsafe extern "efiapi" fn efi_main(
         total_msix_irqs = total_msix_irqs.saturating_add(st.msix_irqs.load(Ordering::Acquire));
         total_tx_drops = total_tx_drops.saturating_add(st.tx_drops.load(Ordering::Acquire));
         total_tls_reqs = total_tls_reqs.saturating_add(st.tls_reqs.load(Ordering::Acquire));
+        total_h3_reqs = total_h3_reqs.saturating_add(st.h3_reqs.load(Ordering::Acquire));
         total_udp_rx = total_udp_rx.saturating_add(st.udp_rx.load(Ordering::Acquire));
         total_timeouts = total_timeouts.saturating_add(st.timeouts.load(Ordering::Acquire));
     }
@@ -1559,7 +1625,7 @@ pub unsafe extern "efiapi" fn efi_main(
         }
         let _ = writeln!(
             s,
-            "[metal-ticker] shutdown summary: cores={online_cores}, compute_shards={compute_shards}, ap_shards={distinct_ap_shards}, io_mode={io_mode}, net_q={net_queues}, tx_csum={tx_csum_on}, reports={final_reports}, tls_reqs={total_tls_reqs}, udp_rx={total_udp_rx}, timeouts={total_timeouts}, wdt_pets={final_wdt_pets}, crash_recovered={crash_recovered_flag}, pkts={total_rx_pkts}/{total_tx_pkts}, doorbells={total_doorbells}, msix_irqs={total_msix_irqs}, ipi_irqs={}, tx_drops={total_tx_drops}",
+            "[metal-ticker] shutdown summary: cores={online_cores}, compute_shards={compute_shards}, ap_shards={distinct_ap_shards}, io_mode={io_mode}, net_q={net_queues}, tx_csum={tx_csum_on}, reports={final_reports}, tls_reqs={total_tls_reqs}, h3_reqs={total_h3_reqs}, udp_rx={total_udp_rx}, timeouts={total_timeouts}, wdt_pets={final_wdt_pets}, crash_recovered={crash_recovered_flag}, pkts={total_rx_pkts}/{total_tx_pkts}, doorbells={total_doorbells}, msix_irqs={total_msix_irqs}, ipi_irqs={}, tx_drops={total_tx_drops}",
             ipi_irq_count()
         );
         let _ = writeln!(s, "GLOMMIO_METAL_TICKER_SMOKE_PASS");
@@ -1574,6 +1640,7 @@ pub unsafe extern "efiapi" fn efi_main(
             total_tx_drops,
             total_msix_irqs,
             total_tls_reqs,
+            total_h3_reqs,
             total_timeouts,
             final_wdt_pets,
             total_udp_rx,

@@ -96,12 +96,13 @@ alloc_udp_port() {
 }
 
 start_passt() {
-    local sock="$1" http_p="$2" tls_p="$3" udp_p="$4"
+    local sock="$1" http_p="$2" tls_p="$3" h3_p="$4" udp_p="$5"
     rm -f "$sock"
     passt -f -q -4 -m 1500 -a 10.0.2.15 -n 24 -g 10.0.2.2 \
         -s "$sock" \
         -t "127.0.0.1/${http_p}:8080" \
         -t "127.0.0.1/${tls_p}:8443" \
+        -u "127.0.0.1/${h3_p}:8443" \
         -u "127.0.0.1/${udp_p}:9000" \
         </dev/null >/dev/null 2>&1 &
     PASST_PID=$!
@@ -237,6 +238,7 @@ if [[ "$NET_MODE" == "mq" ]]; then
     METAL_HOST="10.0.2.15"
     METAL_HTTP="8080"
     METAL_TLS="8443"
+    METAL_H3="8443"
     METAL_UDP="9000"
     MQ_VECTORS="$((2 * SMP_CORES + 2))"
     METAL_NET_ARGS=(
@@ -247,9 +249,10 @@ else
     METAL_HOST="127.0.0.1"
     METAL_HTTP="$(alloc_port)"
     METAL_TLS="$(alloc_port)"
+    METAL_H3="$(alloc_udp_port)"
     METAL_UDP="$(alloc_udp_port)"
     METAL_SOCK="$WORK_DIR/passt-metal.sock"
-    start_passt "$METAL_SOCK" "$METAL_HTTP" "$METAL_TLS" "$METAL_UDP"
+    start_passt "$METAL_SOCK" "$METAL_HTTP" "$METAL_TLS" "$METAL_H3" "$METAL_UDP"
     METAL_NET_ARGS=(
         -netdev "stream,id=net0,server=off,addr.type=unix,addr.path=$METAL_SOCK"
         -device "virtio-net-pci,netdev=net0,disable-legacy=on"
@@ -286,7 +289,7 @@ if [[ "$NET_MODE" == "mq" ]]; then
 else
     echo "    cold_boot_ms  = ${METAL_BOOT_MS} ms (OVMF + UEFI + W^X + ${SMP_CORES}vCPU SMP + NVMe + TLS cert + DHCP -> HTTP 200)"
 fi
-"$LOADGEN" "bare-metal-${LABEL_SUFFIX}-${NET_MODE}" "$METAL_HTTP" "$METAL_TLS" "$METAL_UDP" "$METAL_HOST"
+"$LOADGEN" "bare-metal-${LABEL_SUFFIX}-${NET_MODE}" "$METAL_HTTP" "$METAL_TLS" "$METAL_UDP" "$METAL_HOST" "$METAL_H3"
 
 curl -fsS --max-time 5 "http://${METAL_HOST}:${METAL_HTTP}/shutdown" >/dev/null || true
 wait "$QEMU_PID" 2>/dev/null || true
@@ -296,7 +299,7 @@ if [[ "$NET_MODE" == "mq" ]]; then
 else
     stop_passt
 fi
-grep -E "I/O topology:|TLS 1.3 ready|RSS per-queue rx_pkts=|shutdown summary:" "$METAL_LOG" || true
+grep -E "I/O topology:|TLS 1.3|RSS per-queue rx_pkts=|shutdown summary:" "$METAL_LOG" || true
 
 # =========================================================================
 # GUEST B: Matching Linux 7.3.8 KVM VM running Glommio (io_uring + DmaFile)
@@ -313,6 +316,7 @@ if [[ "$NET_MODE" == "mq" ]]; then
     LINUX_HOST="10.0.2.15"
     LINUX_HTTP="8080"
     LINUX_TLS="8443"
+    LINUX_H3="8443"
     LINUX_UDP="9000"
     MQ_VECTORS="$((2 * SMP_CORES + 2))"
     LINUX_NET_ARGS=(
@@ -323,9 +327,10 @@ else
     LINUX_HOST="127.0.0.1"
     LINUX_HTTP="$(alloc_port)"
     LINUX_TLS="$(alloc_port)"
+    LINUX_H3="$(alloc_udp_port)"
     LINUX_UDP="$(alloc_udp_port)"
     LINUX_SOCK="$WORK_DIR/passt-linux.sock"
-    start_passt "$LINUX_SOCK" "$LINUX_HTTP" "$LINUX_TLS" "$LINUX_UDP"
+    start_passt "$LINUX_SOCK" "$LINUX_HTTP" "$LINUX_TLS" "$LINUX_H3" "$LINUX_UDP"
     LINUX_NET_ARGS=(
         -netdev "stream,id=net0,server=off,addr.type=unix,addr.path=$LINUX_SOCK"
         -device "virtio-net-pci,netdev=net0,disable-legacy=on,romfile="
@@ -357,7 +362,7 @@ echo ""
 echo ">>> Guest B: Linux ${KREL} KVM VM + Glommio io_uring (smp=${SMP_CORES}, net=${NET_MODE})"
 echo "    artifact_size = ${LINUX_SIZE_KB} KiB (vmlinuz + minimal busybox initramfs)"
 echo "    cold_boot_ms  = ${LINUX_BOOT_MS} ms (direct -kernel boot + insmod + static IP -> HTTP 200)"
-"$LOADGEN" "linux-glommio-vm-${NET_MODE}" "$LINUX_HTTP" "$LINUX_TLS" "$LINUX_UDP" "$LINUX_HOST" || {
+"$LOADGEN" "linux-glommio-vm-${NET_MODE}" "$LINUX_HTTP" "$LINUX_TLS" "$LINUX_UDP" "$LINUX_HOST" "$LINUX_H3" || {
     echo "=== Linux guest serial log ===" >&2
     cat "$LINUX_LOG" >&2
     exit 1
