@@ -872,11 +872,12 @@ pub unsafe extern "efiapi" fn efi_main(
     let tx_csum_on = nic.tx_csum_offload();
     let _ = writeln!(
         serial,
-        "[metal-ticker] NIC={} (msix={}, tx_csum={}, placement={:?}, rng_hw={})",
+        "[metal-ticker] NIC={} (msix={}, tx_csum={}, placement={:?}, rss={}, rng_hw={})",
         nic.driver_name(),
         nic.msix_enabled(),
         tx_csum_on,
         devices.ena_tx_placement,
+        devices.ena_rss_configured,
         devices.rng_hardware_seeded
     );
     let _ = writeln!(

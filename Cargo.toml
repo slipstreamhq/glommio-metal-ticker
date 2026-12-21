@@ -16,9 +16,9 @@ qemu-exit = []
 
 [dependencies]
 actor-core = { version = "0.2.2", default-features = false }
-glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "ff99670", features = ["runtime"] }
+glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "9c4592b", features = ["runtime"] }
 glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "61eee39", default-features = false, features = ["alloc"] }
-glommio-metal-net = { git = "https://github.com/slipstreamhq/glommio-metal-net.git", rev = "07b6bf8", features = ["metal-net", "tls", "quic", "http", "h3"] }
+glommio-metal-net = { git = "https://github.com/slipstreamhq/glommio-metal-net.git", rev = "f6f2bbd", features = ["metal-net", "tls", "quic", "http", "h3"] }
 glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "b1ea149", features = ["actor-core", "shardheap"] }
 journal-core = { version = "0.1.1", default-features = false }
 # Force pure-software SHA-1/SHA-512 crates on UEFI/bare-metal targets (avoids
