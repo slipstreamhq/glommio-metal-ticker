@@ -33,10 +33,12 @@ use core::{
 };
 
 use actor_core::{Actor, ActorContext, ExitReason, LocalReplyTo};
+#[cfg(target_arch = "x86_64")]
+use glommio_metal_drivers::PciIoPortAccess;
 use glommio_metal_drivers::{
     DEFAULT_NVME_DMA_PAGES, EcamRegion, IoTopologyPolicy, MetalBlockDevice, MetalDevices,
-    ProbeConfig, collect_pci_mmio_ranges, format_crash_record_json, install_nvme_crash_hook,
-    read_crash_sector, update_crash_uptime_ms,
+    PciBusAccess, ProbeConfig, collect_pci_mmio_ranges, format_crash_record_json,
+    install_nvme_crash_hook, read_crash_sector, update_crash_uptime_ms,
 };
 use glommio_metal_hal::uefi_abi::{Handle, Status, SystemTable};
 use glommio_metal_net::{
@@ -765,18 +767,34 @@ pub unsafe extern "efiapi" fn efi_main(
     let mut serial = MetalSerial::new();
     let _ = writeln!(serial, "[metal-ticker] entered efi_main");
 
-    // 2. Enumerate PCIe ECAM devices before CR3 switch so every 32/64-bit MMIO BAR
-    //    is mapped uncacheable inside our hardened W^X page tables.
-    let ecam_desc = *early
-        .mcfg()
-        .expect("ACPI MCFG missing (required for PCIe ECAM)")
-        .regions()
-        .first()
-        .expect("MCFG has zero ECAM regions");
-    // SAFETY: ACPI MCFG ECAM window is identity-mapped under UEFI.
-    let ecam = unsafe { EcamRegion::new(ecam_desc, early.direct_map()) }.expect("map ECAM");
-    let pci_devices = ecam.enumerate_devices();
+    // 2. Enumerate PCIe devices (preferring ACPI MCFG ECAM, falling back to
+    //    x86_64 PCI Type-1 I/O ports 0xCF8/0xCFC on Nitro shapes without MCFG)
+    //    so every 32/64-bit MMIO BAR is mapped uncacheable inside W^X tables.
+    let pci = if let Some(ecam_desc) = early.mcfg().and_then(|m| m.regions().first().copied()) {
+        // SAFETY: ACPI MCFG ECAM window is identity-mapped under UEFI.
+        PciBusAccess::Ecam(
+            unsafe { EcamRegion::new(ecam_desc, early.direct_map()) }.expect("map ECAM"),
+        )
+    } else {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: CPL 0 on x86_64 with standard PCI Type-1 ports 0xCF8/0xCFC.
+            PciBusAccess::IoPort(unsafe { PciIoPortAccess::new(7) })
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            panic!("ACPI MCFG missing (required for PCIe ECAM on non-x86_64)");
+        }
+    };
+    let pci_devices = pci.enumerate_devices();
     let pci_mmio = collect_pci_mmio_ranges(&pci_devices);
+    let _ = writeln!(
+        serial,
+        "[metal-ticker] PCI ({}): {} devices, {} MMIO BARs",
+        pci.label(),
+        pci_devices.len(),
+        pci_mmio.len()
+    );
 
     // 3. Activate hardened W^X PE32+ page tables, calibrate TSC, install shared IDT/LAPIC,
     //    and dynamically boot every MADT/PSCI AP core (`1..=64`).
@@ -812,7 +830,7 @@ pub unsafe extern "efiapi" fn efi_main(
         // SAFETY: All PCIe BARs mapped UC MMIO by `harden_and_boot_smp`; IDT active for `0x40..=0x7F`.
         unsafe {
             MetalDevices::probe_with_policy(
-                &ecam,
+                &pci,
                 &pci_devices,
                 kernel.direct_map(),
                 pages,
@@ -1450,7 +1468,7 @@ pub unsafe extern "efiapi" fn efi_main(
                 {
                     let wdt_pets = watchdog.as_ref().map_or(0, |w| w.pet_count());
                     if let Some(ref mut wdt) = watchdog {
-                        wdt.disable(&ecam);
+                        wdt.disable(&pci);
                     }
                     bsp_shared.stop_rss_workers.store(true, Ordering::Release);
                     for tx in &ap_txs {
