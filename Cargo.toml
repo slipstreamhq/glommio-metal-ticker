@@ -4,23 +4,19 @@ version      = "0.1.0"
 edition      = "2024"
 rust-version = "1.100"
 license      = "Apache-2.0 OR MIT"
-description  = "Pure-Rust bare-metal UEFI unikernel Top-10 stock ticker over glommio-metal-hal, glommio-metal-runtime, glommio-metal-drivers, glommio-metal-net, actor-core, and journal-core."
+description  = "Pure-Rust bare-metal UEFI unikernel Top-10 stock ticker built on glommio-metal-node (Layer 4 direct SDK) and journal-core."
 repository   = "https://github.com/slipstreamhq/glommio-metal-ticker"
 publish      = false
 
 [features]
 default   = []
-# Enables GET /shutdown -> isa-debug-exit (0x10) for local QEMU automated tests.
+# Enables GET /shutdown -> isa-debug-exit (0x10) and GET /debug/wx-fault for local QEMU tests.
 # Never enable this feature in production or AWS EC2 images.
-qemu-exit = []
+qemu-exit = ["glommio-metal-node/qemu-exit"]
 
 [dependencies]
-actor-core = { version = "0.2.2", default-features = false }
-glommio-metal-drivers = { git = "https://github.com/slipstreamhq/glommio-metal-drivers.git", rev = "a5e47e5", features = ["runtime"] }
-glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "c2acd21", default-features = false, features = ["alloc"] }
-glommio-metal-net = { git = "https://github.com/slipstreamhq/glommio-metal-net.git", rev = "f0b436a", features = ["metal-net", "tls", "quic", "http", "h3"] }
-glommio-metal-runtime = { git = "https://github.com/slipstreamhq/glommio-metal-runtime.git", rev = "08f5082", features = ["actor-core", "shardheap"] }
-journal-core = { version = "0.1.1", default-features = false }
+glommio-metal-node = { git = "https://github.com/slipstreamhq/glommio-metal-cluster.git", rev = "d2ab914", features = ["actor", "h3"] }
+journal-core = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33", default-features = false }
 # Force pure-software SHA-1/SHA-512 crates on UEFI/bare-metal targets (avoids
 # RustCrypto SSE/SHA-NI intrinsics crashing LLVM at -O0; TLS/QUIC SHA-256 uses
 # glommio-metal-net's naked_asm! SHA-NI / ARMv8 SHA2 kernels instead).

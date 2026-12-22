@@ -1,6 +1,6 @@
 //! Stock-ticker HTTP/1.1, HTTPS (TLS 1.3), WebSocket (WS/WSS), and HTTP/3
 //! route handlers, embedded dashboard assets, and zero-allocation `/health`
-//! and `/metrics` telemetry formatters over [`glommio_metal_net`].
+//! and `/metrics` telemetry formatters over [`glommio_metal_node::direct`].
 
 #![forbid(unsafe_code)]
 
@@ -8,8 +8,8 @@ use alloc::{format, string::String, vec::Vec};
 use core::fmt::Write as _;
 
 #[cfg(feature = "qemu-exit")]
-use glommio_metal_net::parse_query_usize;
-use glommio_metal_net::{
+use glommio_metal_node::direct::parse_query_usize;
+use glommio_metal_node::direct::{
     H3Request, H3Responder, HttpRequest, HttpResponder, WsReply, push_u64_ascii_str,
 };
 
@@ -386,7 +386,9 @@ pub fn handle_http_request(
             );
         }
         ("POST", "/api/trade") => {
-            if let Some(trade) = parse_trade_json(req.body, ctx.wall_ms, ctx.compute_shards) {
+            if let Some(trade) =
+                parse_trade_json(req.body_str().unwrap_or(""), ctx.wall_ms, ctx.compute_shards)
+            {
                 responder.scratch.clear();
                 let _ = writeln!(
                     responder.scratch,
