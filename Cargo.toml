@@ -15,7 +15,7 @@ default   = []
 qemu-exit = ["glommio-metal-node/qemu-exit"]
 
 [dependencies]
-glommio-metal-node = { git = "https://github.com/slipstreamhq/glommio-metal-cluster.git", rev = "f7f27dd", features = ["actor", "h3"] }
+glommio-metal-node = { git = "https://github.com/slipstreamhq/glommio-metal-cluster.git", rev = "9b7b4e0", features = ["actor", "h3"] }
 journal-core = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33", default-features = false }
 # Force pure-software SHA-1/SHA-512 crates on UEFI/bare-metal targets (avoids
 # RustCrypto SSE/SHA-NI intrinsics crashing LLVM at -O0; TLS/QUIC SHA-256 uses
