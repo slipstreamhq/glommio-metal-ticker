@@ -9,7 +9,7 @@ publish = false
 bytes = "1"
 futures-lite = "2"
 glommio = { git = "https://github.com/glommio/glommio.git", rev = "689063b8" }
-journal-core = { version = "0.1.1", default-features = false }
+journal-core = { git = "https://github.com/slipstreamhq/journal-core.git", rev = "1a9ab33", default-features = false }
 quic-core = { git = "https://github.com/slipstreamhq/quic-core.git", rev = "feb76d0", default-features = false, features = ["std", "h3"] }
 quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring"] }
 rcgen = "0.14"
